@@ -1,12 +1,23 @@
 import React, { useEffect, useState } from "react";
-import { Classroom, SeatStatus, ViolationLog } from "./types";
-import { CalibrationModal } from "./components/CalibrationModal";
+import { Classroom, TrackedPerson, TrackStatus, TrackSummary, ViolationLog } from "./types";
 
-const STATUS_STYLE: Record<SeatStatus, string> = {
-  EMPTY: "bg-slate-800/70 border-slate-700 text-slate-400",
-  NORMAL: "bg-emerald-950/80 border-emerald-500 text-emerald-200",
-  SUSPICIOUS: "bg-amber-950/90 border-amber-400 text-amber-200 shadow-lg shadow-amber-500/20",
+const EMPTY_SUMMARY: TrackSummary = {
+  total: 0,
+  normal: 0,
+  suspicious: 0,
+  violation: 0,
+};
+
+const STATUS_STYLE: Record<TrackStatus, string> = {
+  NORMAL: "bg-emerald-950/70 border-emerald-500/80 text-emerald-100",
+  SUSPICIOUS: "bg-amber-950/90 border-amber-400 text-amber-100 shadow-lg shadow-amber-500/20",
   VIOLATION: "bg-rose-950 border-rose-500 text-rose-100 animate-pulse shadow-lg shadow-rose-600/40",
+};
+
+const STATUS_LABEL: Record<TrackStatus, string> = {
+  NORMAL: "Bình thường",
+  SUSPICIOUS: "Nghi ngờ",
+  VIOLATION: "Vi phạm",
 };
 
 export const App: React.FC = () => {
@@ -14,9 +25,9 @@ export const App: React.FC = () => {
   const [selectedRoom, setSelectedRoom] = useState<Classroom | null>(null);
   const [running, setRunning] = useState<boolean>(false);
   const [fps, setFps] = useState<number>(0);
-  const [seatStates, setSeatStates] = useState<Record<string, SeatStatus>>({});
+  const [tracks, setTracks] = useState<TrackedPerson[]>([]);
+  const [summary, setSummary] = useState<TrackSummary>(EMPTY_SUMMARY);
   const [violations, setViolations] = useState<ViolationLog[]>([]);
-  const [showCalib, setShowCalib] = useState<boolean>(false);
   const [previewImg, setPreviewImg] = useState<string | null>(null);
   const [streamRetry, setStreamRetry] = useState<number>(0);
 
@@ -32,7 +43,8 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!selectedRoom) return;
-    setSeatStates({});
+    setTracks([]);
+    setSummary(EMPTY_SUMMARY);
     fetch(`/api/violations?classroom_id=${selectedRoom.id}`)
       .then((r) => r.json())
       .then(setViolations)
@@ -48,11 +60,13 @@ export const App: React.FC = () => {
       ws = new WebSocket(`${proto}://${window.location.host}/ws/classrooms/${selectedRoom.id}`);
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
-        if (msg.event === "INITIAL_STATE" && msg.seat_states) {
-          setSeatStates(msg.seat_states);
-        } else if (msg.event === "SEAT_STATE_CHANGED" && msg.classroom_id === selectedRoom.id) {
-          setSeatStates((prev) => ({ ...prev, [String(msg.seat_id)]: msg.status }));
-          if (msg.status === "SUSPICIOUS" || msg.status === "VIOLATION") {
+        if (msg.event === "INITIAL_STATE") {
+          setTracks(Array.isArray(msg.tracks) ? msg.tracks : []);
+          setSummary(msg.summary || EMPTY_SUMMARY);
+        } else if (msg.event === "TRACKS_UPDATED" && msg.classroom_id === selectedRoom.id) {
+          setTracks(Array.isArray(msg.tracks) ? msg.tracks : []);
+          setSummary(msg.summary || EMPTY_SUMMARY);
+          if (msg.has_new_violation) {
             fetch(`/api/violations?classroom_id=${selectedRoom.id}`)
               .then((r) => r.json())
               .then(setViolations)
@@ -84,8 +98,12 @@ export const App: React.FC = () => {
           const isCurrentRoom = Boolean(st.running && st.classroom_id === selectedRoom.id);
           setRunning(isCurrentRoom);
           setFps(isCurrentRoom ? st.fps || 0 : 0);
-          if (isCurrentRoom && st.seat_states) {
-            setSeatStates(st.seat_states);
+          if (isCurrentRoom) {
+            if (Array.isArray(st.tracks)) setTracks(st.tracks);
+            if (st.summary) setSummary(st.summary);
+          } else {
+            setTracks([]);
+            setSummary(EMPTY_SUMMARY);
           }
         })
         .catch(() => {});
@@ -98,6 +116,8 @@ export const App: React.FC = () => {
     if (running) {
       await fetch("/api/monitoring/stop", { method: "POST" });
       setRunning(false);
+      setTracks([]);
+      setSummary(EMPTY_SUMMARY);
     } else {
       await fetch("/api/monitoring/start", {
         method: "POST",
@@ -144,6 +164,8 @@ export const App: React.FC = () => {
     }
   };
 
+  const holdSec = selectedRoom?.suspicious_hold_sec || 2.0;
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
       <header className="border-b border-slate-800 bg-slate-900/80 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
@@ -152,7 +174,7 @@ export const App: React.FC = () => {
             Hệ thống Giám sát & Cảnh báo Sử dụng Điện thoại trong Lớp học
           </h1>
           <p className="text-xs text-slate-400">
-            Cascade AI Pipeline: YOLOv8n-pose (Mức 0–1) → Smart ROI Crop YOLOv8n (Mức 2)
+            Cascade AI Pipeline: YOLOv8n-pose + ByteTrack (Mức 0–1) → Smart ROI Crop YOLOv8n (Mức 2)
           </p>
         </div>
 
@@ -166,6 +188,8 @@ export const App: React.FC = () => {
                   await fetch("/api/monitoring/stop", { method: "POST" });
                   setRunning(false);
                 }
+                setTracks([]);
+                setSummary(EMPTY_SUMMARY);
                 setSelectedRoom(found);
               }
             }}
@@ -208,13 +232,6 @@ export const App: React.FC = () => {
           )}
 
           <button
-            onClick={() => setShowCalib(true)}
-            className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-sm font-medium"
-          >
-            Hiệu chỉnh Bàn học
-          </button>
-
-          <button
             onClick={toggleMonitoring}
             className={`px-4 py-2 rounded-lg font-semibold text-sm ${
               running ? "bg-rose-600 hover:bg-rose-500" : "bg-emerald-600 hover:bg-emerald-500"
@@ -229,7 +246,7 @@ export const App: React.FC = () => {
         <section className="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-col">
           <div className="flex items-center justify-between mb-3">
             <span className="font-semibold text-sm text-slate-200">
-              Luồng Camera Trực tiếp (Overlay AI Cascade)
+              Luồng Camera Trực tiếp (Nhận diện & Theo vết Trực tiếp)
             </span>
             <span className="text-xs px-2.5 py-1 rounded-full bg-slate-800 text-emerald-400 font-mono">
               {running ? `LIVE • ${fps} FPS` : "STANDBY"}
@@ -255,37 +272,72 @@ export const App: React.FC = () => {
         <section className="lg:col-span-5 flex flex-col gap-6">
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
             <div className="flex items-center justify-between mb-3">
-              <h2 className="font-semibold text-sm">Sơ đồ Chỗ ngồi Thời gian thực</h2>
-              <div className="flex gap-2 text-xs">
-                <span className="px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-600">
-                  Bình thường
-                </span>
-                <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-500">
-                  Nghi ngờ (Mức 1)
-                </span>
-                <span className="px-2 py-0.5 rounded bg-rose-950 text-rose-200 border border-rose-500">
-                  Vi phạm (Mức 2)
-                </span>
+              <h2 className="font-semibold text-sm">Theo dõi Học sinh Thời gian thực</h2>
+              <span className="text-xs text-slate-400 font-mono">
+                {summary.total} đang nhận diện
+              </span>
+            </div>
+
+            <div className="grid grid-cols-4 gap-2 mb-3 text-center">
+              <div className="rounded-lg bg-slate-800/80 border border-slate-700 py-2 px-1">
+                <div className="text-[11px] text-slate-400">Tổng</div>
+                <div className="text-lg font-bold text-white">{summary.total}</div>
+              </div>
+              <div className="rounded-lg bg-emerald-950/60 border border-emerald-700/70 py-2 px-1">
+                <div className="text-[11px] text-emerald-300">Bình thường</div>
+                <div className="text-lg font-bold text-emerald-200">{summary.normal}</div>
+              </div>
+              <div className="rounded-lg bg-amber-950/60 border border-amber-600/70 py-2 px-1">
+                <div className="text-[11px] text-amber-300">Nghi ngờ</div>
+                <div className="text-lg font-bold text-amber-200">{summary.suspicious}</div>
+              </div>
+              <div className="rounded-lg bg-rose-950/70 border border-rose-600/70 py-2 px-1">
+                <div className="text-[11px] text-rose-300">Vi phạm</div>
+                <div className="text-lg font-bold text-rose-200">{summary.violation}</div>
               </div>
             </div>
 
-            {selectedRoom && (
-              <div
-                className="grid gap-3"
-                style={{
-                  gridTemplateColumns: `repeat(${selectedRoom.grid_cols}, minmax(0, 1fr))`,
-                }}
-              >
-                {selectedRoom.seats.map((seat) => {
-                  const st: SeatStatus =
-                    (seat.id !== undefined && seatStates[String(seat.id)]) || "EMPTY";
+            {tracks.length === 0 ? (
+              <div className="text-xs text-slate-500 py-6 text-center border border-dashed border-slate-800 rounded-lg">
+                {running
+                  ? "Chưa phát hiện học sinh nào trong khung hình."
+                  : "Bấm \"Bắt đầu Giám sát\" để nhận diện học sinh trực tiếp."}
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-64 overflow-y-auto pr-1">
+                {tracks.map((t) => {
+                  const pct = Math.min(100, Math.round((t.suspect_seconds / Math.max(0.5, holdSec)) * 100));
                   return (
                     <div
-                      key={seat.id || seat.label}
-                      className={`p-3 rounded-xl border-2 transition-all ${STATUS_STYLE[st]}`}
+                      key={t.track_id}
+                      className={`p-2.5 rounded-xl border-2 transition-all ${STATUS_STYLE[t.status]}`}
                     >
-                      <div className="text-xs opacity-75">{seat.label}</div>
-                      <div className="text-sm font-bold mt-1">{st}</div>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-semibold truncate">{t.subject_label}</span>
+                        <span className="text-[10px] font-mono opacity-85">
+                          {t.suspect_seconds.toFixed(1)}s
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between mt-1">
+                        <span className="text-xs font-bold">{STATUS_LABEL[t.status]}</span>
+                        {t.status === "VIOLATION" && t.confidence !== null && (
+                          <span className="text-[10px] font-mono bg-rose-900/80 px-1.5 py-0.5 rounded">
+                            {(t.confidence * 100).toFixed(0)}%
+                          </span>
+                        )}
+                      </div>
+                      <div className="w-full h-1 bg-black/30 rounded-full mt-2 overflow-hidden">
+                        <div
+                          className={`h-full transition-all ${
+                            t.status === "VIOLATION"
+                              ? "bg-rose-400"
+                              : t.status === "SUSPICIOUS"
+                              ? "bg-amber-400"
+                              : "bg-emerald-400"
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
                     </div>
                   );
                 })}
@@ -318,7 +370,7 @@ export const App: React.FC = () => {
                   >
                     <div>
                       <div className="font-semibold text-slate-100">
-                        {v.seat_label} —{" "}
+                        {v.subject_label} —{" "}
                         <span
                           className={
                             v.level === "VIOLATION" ? "text-rose-400" : "text-amber-400"
@@ -356,17 +408,6 @@ export const App: React.FC = () => {
           </div>
         </section>
       </main>
-
-      {showCalib && selectedRoom && (
-        <CalibrationModal
-          classroom={selectedRoom}
-          onClose={() => setShowCalib(false)}
-          onSaved={(updated) => {
-            setSelectedRoom(updated);
-            setClassrooms((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
-          }}
-        />
-      )}
 
       {previewImg && (
         <div
