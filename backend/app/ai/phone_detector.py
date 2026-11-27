@@ -5,11 +5,10 @@ from backend.app.ai.types import (
     CameraProfile,
     PersonDetection,
     PhoneDetectionBox,
-    SeatStatus,
+    TrackStatus,
     TrackRuntimeState,
 )
-from backend.app.ai.seat_mapper import KP_CONF_MIN, shoulder_metrics
-from backend.app.ai.pose_analyzer import ARM_KP_CONF
+from backend.app.ai.pose_analyzer import ARM_KP_CONF, shoulder_metrics
 
 
 def compute_smart_roi_crop(
@@ -73,21 +72,21 @@ def update_level2_verification(
         state.last_confidence = best.confidence
         state.last_phone_box = best.bbox_xyxy
         if state.phone_hits >= required_hits:
-            state.status = SeatStatus.VIOLATION
+            state.status = TrackStatus.VIOLATION
     else:
         if not state.is_posture_suspect:
             state.phone_hits = 0
             state.last_phone_box = None
             state.last_confidence = None
             state.suspect_seconds = 0.0
-            state.status = SeatStatus.NORMAL
+            state.status = TrackStatus.NORMAL
         else:
             state.phone_hits = max(0, state.phone_hits - 1)
             if state.phone_hits == 0:
                 state.last_phone_box = None
                 state.last_confidence = None
-                if state.status == SeatStatus.VIOLATION:
-                    state.status = SeatStatus.SUSPICIOUS
+                if state.status == TrackStatus.VIOLATION:
+                    state.status = TrackStatus.SUSPICIOUS
     return state
 
 

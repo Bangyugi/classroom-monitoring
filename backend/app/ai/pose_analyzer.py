@@ -1,10 +1,27 @@
 from __future__ import annotations
 
 import math
-from backend.app.ai.types import CameraProfile, PersonDetection, SeatStatus, TrackRuntimeState
-from backend.app.ai.seat_mapper import KP_CONF_MIN, shoulder_metrics
+from backend.app.ai.types import CameraProfile, PersonDetection, TrackStatus, TrackRuntimeState
 
+KP_CONF_MIN = 0.30
 ARM_KP_CONF = 0.22
+
+
+def shoulder_metrics(person: PersonDetection) -> tuple[tuple[float, float], float, bool]:
+    x1, y1, x2, y2 = person.bbox_xyxy
+    bbox_w = max(1.0, float(x2 - x1))
+    bbox_h = max(1.0, float(y2 - y1))
+    kpts = person.keypoints_xyc
+
+    l_sh, r_sh = kpts[5], kpts[6]
+    if l_sh[2] >= KP_CONF_MIN and r_sh[2] >= KP_CONF_MIN:
+        mid_x = float((l_sh[0] + r_sh[0]) * 0.5)
+        mid_y = float((l_sh[1] + r_sh[1]) * 0.5)
+        dist = math.hypot(float(l_sh[0] - r_sh[0]), float(l_sh[1] - r_sh[1]))
+        sh_w = max(dist, 0.35 * bbox_w)
+        return (mid_x, mid_y), sh_w, True
+
+    return (float((x1 + x2) * 0.5), float(y1 + 0.30 * bbox_h)), 0.35 * bbox_w, False
 
 
 def evaluate_front_view(person: PersonDetection) -> tuple[bool, float]:
@@ -146,7 +163,6 @@ class PoseTimeTracker:
     def update_track(
         self,
         person: PersonDetection,
-        seat_id: int | None,
         dt: float,
         visual_phone_detected: bool = False,
     ) -> TrackRuntimeState:
@@ -155,7 +171,6 @@ class PoseTimeTracker:
             state = TrackRuntimeState(track_id=person.track_id)
             self.tracks[person.track_id] = state
 
-        state.seat_id = seat_id
         state.absent_seconds = 0.0
         is_suspect, ratio = evaluate_posture(person, self.profile)
         effective_suspect = is_suspect or visual_phone_detected
@@ -171,10 +186,10 @@ class PoseTimeTracker:
                 state.phone_hits = 0
 
         if state.suspect_seconds >= self.hold_seconds:
-            if state.status != SeatStatus.VIOLATION:
-                state.status = SeatStatus.SUSPICIOUS
+            if state.status != TrackStatus.VIOLATION:
+                state.status = TrackStatus.SUSPICIOUS
         else:
-            state.status = SeatStatus.NORMAL
+            state.status = TrackStatus.NORMAL
             if not visual_phone_detected:
                 state.last_phone_box = None
 

@@ -1,6 +1,6 @@
 import numpy as np
-from backend.app.ai.types import CameraProfile, PersonDetection, SeatStatus
-from backend.app.ai.pose_analyzer import evaluate_posture, PoseTimeTracker
+from backend.app.ai.types import CameraProfile, PersonDetection, TrackStatus
+from backend.app.ai.pose_analyzer import evaluate_posture, PoseTimeTracker, shoulder_metrics
 
 
 def build_front_person(
@@ -113,20 +113,40 @@ def test_time_window_tracker_triggers_suspicious_after_hold_seconds():
     tracker = PoseTimeTracker(profile=CameraProfile.FRONT_VIEW, hold_seconds=3.0)
     suspect_person = build_front_person(nose_y=280, l_wrist=(480, 360, 0.9), r_wrist=(520, 360, 0.9))
 
-    st1 = tracker.update_track(suspect_person, seat_id=5, dt=1.5)
-    assert st1.status == SeatStatus.NORMAL
+    st1 = tracker.update_track(suspect_person, dt=1.5)
+    assert st1.status == TrackStatus.NORMAL
 
-    st2 = tracker.update_track(suspect_person, seat_id=5, dt=1.6)
-    assert st2.status == SeatStatus.SUSPICIOUS
+    st2 = tracker.update_track(suspect_person, dt=1.6)
+    assert st2.status == TrackStatus.SUSPICIOUS
     assert st2.suspect_seconds >= 3.0
 
 
 def test_pose_time_tracker_prunes_stale_tracks():
     tracker = PoseTimeTracker(profile=CameraProfile.FRONT_VIEW, hold_seconds=3.0)
     p1 = build_front_person(nose_y=235, l_wrist=(480, 380, 0.9), r_wrist=(520, 380, 0.9))
-    tracker.update_track(p1, seat_id=1, dt=0.5)
+    tracker.update_track(p1, dt=0.5)
     assert 1 in tracker.tracks
 
     tracker.prune_absent_tracks(active_track_ids=set(), dt=35.0, max_absent_sec=30.0)
     assert 1 not in tracker.tracks
+
+
+def test_shoulder_metrics_returns_midpoint_and_width():
+    kpts = np.zeros((17, 3), dtype=np.float32)
+    kpts[5] = (400, 300, 0.9)
+    kpts[6] = (500, 300, 0.9)
+    person = PersonDetection(track_id=1, bbox_xyxy=(350, 200, 550, 500), keypoints_xyc=kpts)
+
+    (mx, my), sh_w, has_sh = shoulder_metrics(person)
+    assert has_sh is True
+    assert abs(mx - 450.0) < 1e-4
+    assert abs(my - 300.0) < 1e-4
+    assert abs(sh_w - 100.0) < 1e-4
+
+    kpts_missing = np.zeros((17, 3), dtype=np.float32)
+    person_no_sh = PersonDetection(track_id=2, bbox_xyxy=(100, 100, 300, 400), keypoints_xyc=kpts_missing)
+    (mx2, my2), sh_w2, has_sh2 = shoulder_metrics(person_no_sh)
+    assert has_sh2 is False
+    assert abs(mx2 - 200.0) < 1e-4
+    assert abs(sh_w2 - 70.0) < 1e-4
 

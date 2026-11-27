@@ -10,8 +10,7 @@ class CameraProfile(str, Enum):
     REAR_VIEW = "REAR_VIEW"
 
 
-class SeatStatus(str, Enum):
-    EMPTY = "EMPTY"
+class TrackStatus(str, Enum):
     NORMAL = "NORMAL"
     SUSPICIOUS = "SUSPICIOUS"
     VIOLATION = "VIOLATION"
@@ -25,15 +24,6 @@ class PersonDetection:
 
 
 @dataclass
-class SeatPolygon:
-    seat_id: int
-    label: str
-    polygon_norm: list[tuple[float, float]]
-    row_idx: int = 0
-    col_idx: int = 0
-
-
-@dataclass
 class PhoneDetectionBox:
     bbox_xyxy: tuple[float, float, float, float]
     confidence: float
@@ -42,15 +32,13 @@ class PhoneDetectionBox:
 @dataclass
 class TrackRuntimeState:
     track_id: int
-    seat_id: int | None = None
     suspect_seconds: float = 0.0
     phone_hits: int = 0
     is_posture_suspect: bool = False
-    status: SeatStatus = SeatStatus.NORMAL
+    status: TrackStatus = TrackStatus.NORMAL
     last_confidence: float | None = None
     last_phone_box: tuple[float, float, float, float] | None = None
     last_roi_box: tuple[int, int, int, int] | None = None
     last_snapshot_ts: float = 0.0
     head_ratio: float = 0.0
     absent_seconds: float = 0.0
-
