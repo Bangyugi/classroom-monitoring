@@ -1,11 +1,9 @@
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.pool import StaticPool
 from backend.app.core.database import migrate_legacy_schema
 
 
-def test_migrate_legacy_schema_upgrades_tables_and_preserves_logs(tmp_path):
-    db_file = tmp_path / "legacy.db"
-    eng = create_engine(f"sqlite:///{db_file}")
-
+def _create_legacy_schema(eng) -> None:
     with eng.begin() as conn:
         conn.execute(text("""
             CREATE TABLE classrooms (
@@ -44,6 +42,14 @@ def test_migrate_legacy_schema_upgrades_tables_and_preserves_logs(tmp_path):
                 created_at DATETIME
             )
         """))
+
+
+def test_migrate_legacy_schema_upgrades_tables_and_preserves_logs(tmp_path):
+    db_file = tmp_path / "legacy.db"
+    eng = create_engine(f"sqlite:///{db_file}")
+    _create_legacy_schema(eng)
+
+    with eng.begin() as conn:
         conn.execute(text(
             "INSERT INTO classrooms (id, name, camera_source, camera_profile, grid_rows, grid_cols) "
             "VALUES (1, 'Phòng A1', '0', 'FRONT_VIEW', 1, 1)"
@@ -76,5 +82,27 @@ def test_migrate_legacy_schema_upgrades_tables_and_preserves_logs(tmp_path):
     with eng.connect() as conn:
         row = conn.execute(text("SELECT subject_label, track_id, level FROM violation_logs WHERE id = 10")).fetchone()
         assert row == ("Dãy 1 - Bàn 1", 14, "VIOLATION")
+
+    eng.dispose()
+
+
+def test_migrate_legacy_schema_static_pool_no_deadlock():
+    eng = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    _create_legacy_schema(eng)
+
+    migrate_legacy_schema(eng)
+    migrate_legacy_schema(eng)
+
+    insp = inspect(eng)
+    assert "seats" not in insp.get_table_names()
+    assert {"grid_rows", "grid_cols"}.isdisjoint({c["name"] for c in insp.get_columns("classrooms")})
+    v_cols = {c["name"] for c in insp.get_columns("violation_logs")}
+    assert "seat_id" not in v_cols
+    assert "seat_label" not in v_cols
+    assert "subject_label" in v_cols
 
     eng.dispose()

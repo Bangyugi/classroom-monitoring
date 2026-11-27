@@ -11,10 +11,10 @@ Base = declarative_base()
 
 
 def migrate_legacy_schema(db_engine) -> None:
-    insp = inspect(db_engine)
-    tables = set(insp.get_table_names())
-
     with db_engine.begin() as conn:
+        insp = inspect(conn)
+        tables = set(insp.get_table_names())
+
         if "seats" in tables:
             conn.execute(text("DROP TABLE seats"))
 

@@ -58,6 +58,8 @@ class MonitoringWorker:
             if not room:
                 return
             with self._lock:
+                if self.engine is None or self.classroom_id != classroom_id:
+                    return
                 self.engine.update_config(
                     profile=CameraProfile(room.camera_profile),
                     hold_seconds=room.suspicious_hold_sec,
@@ -187,6 +189,8 @@ class MonitoringWorker:
 
                 last_persons = self._extract_persons(frame)
                 with self._lock:
+                    if not self.running or self.engine is None or self.classroom_id != classroom_id:
+                        break
                     events = self.engine.process_detections(frame, last_persons, dt=dt)
                     active_tracks = self.engine.get_active_tracks()
                     annotated = render_annotated_frame(
@@ -197,7 +201,7 @@ class MonitoringWorker:
                 self._handle_updates(classroom_id, events, active_tracks, annotated)
             else:
                 with self._lock:
-                    if self.engine is None:
+                    if not self.running or self.engine is None or self.classroom_id != classroom_id:
                         break
                     annotated = render_annotated_frame(
                         frame,
