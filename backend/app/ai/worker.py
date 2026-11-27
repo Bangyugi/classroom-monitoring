@@ -11,13 +11,14 @@ import numpy as np
 from backend.app.core.config import PHONE_WEIGHTS, POSE_WEIGHTS, ROOT_DIR, SNAPSHOTS_DIR
 from backend.app.core.database import SessionLocal
 from backend.app.models.entities import Classroom, ViolationLog
-from backend.app.ai.types import CameraProfile, PersonDetection, SeatPolygon, SeatStatus
-from backend.app.ai.cascade_engine import CascadeEngine
+from backend.app.ai.types import CameraProfile, PersonDetection, TrackStatus
+from backend.app.ai.cascade_engine import CascadeEngine, summarize_tracks
 from backend.app.ai.phone_detector import YoloPhoneDetector
 from backend.app.ai.overlay import render_annotated_frame
 from backend.app.api.ws import ws_manager
 
 SNAPSHOT_COOLDOWN_SEC = 10.0
+WS_SYNC_INTERVAL_SEC = 0.5
 
 
 def _natural_frame_sort_key(path: Path) -> tuple[str, int, str]:
@@ -29,68 +30,25 @@ def _natural_frame_sort_key(path: Path) -> tuple[str, int, str]:
     return (path.stem, int(nums[-1]) if nums else 0, path.name)
 
 
-def read_single_frame(camera_source: str) -> np.ndarray:
-    src = int(camera_source) if camera_source.isdigit() else camera_source
-    if isinstance(src, str) and not src.startswith("rtsp://"):
-        p = Path(src) if Path(src).is_absolute() else (ROOT_DIR / src)
-        if p.is_dir():
-            imgs = sorted(p.glob("*.jpg"))
-            if imgs:
-                img = cv2.imread(str(imgs[0]))
-                if img is not None:
-                    return img
-        elif p.is_file() and p.suffix.lower() in (".jpg", ".png", ".jpeg"):
-            img = cv2.imread(str(p))
-            if img is not None:
-                return img
-
-    cap = cv2.VideoCapture(src)
-    ok, frame = cap.read()
-    cap.release()
-    if ok and frame is not None:
-        return frame
-
-    canvas = np.full((720, 1280, 3), 35, dtype=np.uint8)
-    cv2.putText(
-        canvas,
-        f"Camera preview: {camera_source}",
-        (60, 360),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        1.0,
-        (200, 200, 200),
-        2,
-    )
-    return canvas
-
-
 class MonitoringWorker:
     def __init__(self):
         self.running = False
         self.classroom_id: int | None = None
         self.fps: float = 0.0
         self.latest_jpeg: bytes | None = None
-        self.latest_raw_frame: np.ndarray | None = None
         self.engine: CascadeEngine | None = None
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._pose_model = None
         self._phone_detector = YoloPhoneDetector(weights_path=PHONE_WEIGHTS)
         self._last_snapshot_ts: dict[tuple[int, str], float] = {}
+        self._last_ws_signature: tuple[tuple[int, str], ...] = ()
+        self._last_ws_broadcast_ts: float = 0.0
 
     def _ensure_pose_model(self):
         if self._pose_model is None:
             from ultralytics import YOLO
             self._pose_model = YOLO(POSE_WEIGHTS)
-
-    def get_snapshot_frame(self, classroom_id: int, camera_source: str) -> np.ndarray:
-        with self._lock:
-            if (
-                self.running
-                and self.classroom_id == classroom_id
-                and self.latest_raw_frame is not None
-            ):
-                return self.latest_raw_frame.copy()
-        return read_single_frame(camera_source)
 
     def reload_classroom_config(self, classroom_id: int):
         if self.classroom_id != classroom_id or self.engine is None:
@@ -99,22 +57,12 @@ class MonitoringWorker:
             room = db.query(Classroom).filter(Classroom.id == classroom_id).first()
             if not room:
                 return
-            seats = [
-                SeatPolygon(
-                    seat_id=s.id,
-                    label=s.label,
-                    polygon_norm=[(float(p[0]), float(p[1])) for p in s.polygon_norm],
-                    row_idx=s.row_idx,
-                    col_idx=s.col_idx,
-                )
-                for s in room.seats
-            ]
             with self._lock:
                 self.engine.update_config(
-                    seats=seats,
                     profile=CameraProfile(room.camera_profile),
                     hold_seconds=room.suspicious_hold_sec,
                     phone_conf_thres=room.phone_conf_thres,
+                    single_person_assist=(room.camera_source == "0"),
                 )
 
     def start(self, classroom_id: int):
@@ -124,8 +72,9 @@ class MonitoringWorker:
             self.running = True
             self.fps = 0.0
             self.latest_jpeg = None
-            self.latest_raw_frame = None
             self._last_snapshot_ts.clear()
+            self._last_ws_signature = ()
+            self._last_ws_broadcast_ts = 0.0
         self._thread = threading.Thread(target=self._run_loop, args=(classroom_id,), daemon=True)
         self._thread.start()
 
@@ -137,15 +86,19 @@ class MonitoringWorker:
         with self._lock:
             self.fps = 0.0
             self.latest_jpeg = None
-            self.latest_raw_frame = None
+            self.engine = None
+            self._last_ws_signature = ()
 
-    def get_seat_states(self, classroom_id: int | None = None) -> dict[int, str]:
+    def get_active_tracks_payload(
+        self, classroom_id: int | None = None
+    ) -> tuple[list[dict], dict[str, int]]:
         with self._lock:
-            if not self.engine:
-                return {}
+            if not self.engine or not self.running:
+                return [], summarize_tracks([])
             if classroom_id is not None and self.classroom_id != classroom_id:
-                return {}
-            return {k: v.value for k, v in self.engine.seat_statuses.items()}
+                return [], summarize_tracks([])
+            tracks = self.engine.get_active_tracks()
+            return tracks, summarize_tracks(tracks)
 
     def _iter_frames(self, camera_source: str):
         src = int(camera_source) if camera_source.isdigit() else camera_source
@@ -158,7 +111,6 @@ class MonitoringWorker:
                     frame = cv2.imread(str(imgs[idx % len(imgs)]))
                     idx += 1
                     if frame is not None:
-                        # Lặp mỗi frame tĩnh 3 nhịp (~0.45s/ảnh gốc) vì ảnh CCTV trong dataset là các frame cắt thưa
                         for _ in range(3):
                             if not self.running:
                                 break
@@ -204,22 +156,12 @@ class MonitoringWorker:
                 return
             camera_source = room.camera_source
             frame_skip = max(1, room.frame_skip)
-            seats = [
-                SeatPolygon(
-                    seat_id=s.id,
-                    label=s.label,
-                    polygon_norm=[(float(p[0]), float(p[1])) for p in s.polygon_norm],
-                    row_idx=s.row_idx,
-                    col_idx=s.col_idx,
-                )
-                for s in room.seats
-            ]
             with self._lock:
                 self.engine = CascadeEngine(
-                    seats=seats,
                     profile=CameraProfile(room.camera_profile),
                     hold_seconds=room.suspicious_hold_sec,
                     phone_conf_thres=room.phone_conf_thres,
+                    single_person_assist=(camera_source == "0"),
                     phone_detect_fn=self._phone_detector.detect_on_roi,
                 )
 
@@ -237,8 +179,6 @@ class MonitoringWorker:
             inst_fps = 1.0 / frame_dt
             self.fps = round(inst_fps if self.fps == 0.0 else (0.8 * self.fps + 0.2 * inst_fps), 1)
 
-            with self._lock:
-                self.latest_raw_frame = frame
             frame_idx += 1
             if frame_idx % frame_skip == 0:
                 now = time.perf_counter()
@@ -248,20 +188,19 @@ class MonitoringWorker:
                 last_persons = self._extract_persons(frame)
                 with self._lock:
                     events = self.engine.process_detections(frame, last_persons, dt=dt)
+                    active_tracks = self.engine.get_active_tracks()
                     annotated = render_annotated_frame(
                         frame,
-                        self.engine.seats,
-                        self.engine.seat_statuses,
                         self.engine.pose_tracker.tracks,
                         last_persons,
                     )
-                self._handle_events(classroom_id, events, annotated)
+                self._handle_updates(classroom_id, events, active_tracks, annotated)
             else:
                 with self._lock:
+                    if self.engine is None:
+                        break
                     annotated = render_annotated_frame(
                         frame,
-                        self.engine.seats,
-                        self.engine.seat_statuses,
                         self.engine.pose_tracker.tracks,
                         last_persons,
                     )
@@ -270,50 +209,62 @@ class MonitoringWorker:
             if ok:
                 self.latest_jpeg = buf.tobytes()
 
-    def _handle_events(self, classroom_id: int, events, annotated_frame: np.ndarray):
-        if not events:
-            return
+    def _handle_updates(
+        self,
+        classroom_id: int,
+        events,
+        active_tracks: list[dict],
+        annotated_frame: np.ndarray,
+    ):
         now_ts = time.time()
-        with SessionLocal() as db:
-            for ev in events:
-                snapshot_url = None
-                if ev.is_escalation and ev.status in (SeatStatus.SUSPICIOUS, SeatStatus.VIOLATION):
-                    key = (ev.seat_id, ev.status.value)
-                    last_ts = self._last_snapshot_ts.get(key, 0.0)
-                    if (now_ts - last_ts) >= SNAPSHOT_COOLDOWN_SEC:
-                        self._last_snapshot_ts[key] = now_ts
-                        ts_int = int(now_ts * 1000)
-                        fname = f"room{classroom_id}_seat{ev.seat_id}_{ts_int}.jpg"
-                        cv2.imwrite(str(SNAPSHOTS_DIR / fname), annotated_frame)
-                        snapshot_url = f"/storage/snapshots/{fname}"
+        has_new_violation = False
 
-                        log_row = ViolationLog(
-                            classroom_id=classroom_id,
-                            seat_id=ev.seat_id,
-                            seat_label=ev.seat_label,
-                            track_id=ev.track_id,
-                            level=ev.status.value,
-                            confidence=ev.confidence,
-                            snapshot_url=snapshot_url,
-                        )
-                        db.add(log_row)
-                        db.commit()
+        if events:
+            with SessionLocal() as db:
+                for ev in events:
+                    if ev.is_escalation and ev.status in (TrackStatus.SUSPICIOUS, TrackStatus.VIOLATION):
+                        key = (ev.track_id, ev.status.value)
+                        last_ts = self._last_snapshot_ts.get(key, 0.0)
+                        if (now_ts - last_ts) >= SNAPSHOT_COOLDOWN_SEC:
+                            self._last_snapshot_ts[key] = now_ts
+                            ts_int = int(now_ts * 1000)
+                            fname = f"room{classroom_id}_track{ev.track_id}_{ts_int}.jpg"
+                            cv2.imwrite(str(SNAPSHOTS_DIR / fname), annotated_frame)
+                            snapshot_url = f"/storage/snapshots/{fname}"
 
-                ws_manager.broadcast_from_thread(
-                    classroom_id,
-                    {
-                        "event": "SEAT_STATE_CHANGED",
-                        "classroom_id": classroom_id,
-                        "seat_id": ev.seat_id,
-                        "seat_label": ev.seat_label,
-                        "status": ev.status.value,
-                        "track_id": ev.track_id,
-                        "suspect_seconds": ev.suspect_seconds,
-                        "confidence": ev.confidence,
-                        "snapshot_url": snapshot_url,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                    },
-                )
+                            log_row = ViolationLog(
+                                classroom_id=classroom_id,
+                                track_id=ev.track_id,
+                                subject_label=ev.subject_label,
+                                level=ev.status.value,
+                                confidence=ev.confidence,
+                                snapshot_url=snapshot_url,
+                            )
+                            db.add(log_row)
+                            db.commit()
+                            has_new_violation = True
+
+        signature = tuple((t["track_id"], t["status"]) for t in active_tracks)
+        any_counting = any(t["suspect_seconds"] > 0.0 for t in active_tracks)
+        should_broadcast = (
+            bool(events)
+            or signature != self._last_ws_signature
+            or (any_counting and (now_ts - self._last_ws_broadcast_ts) >= WS_SYNC_INTERVAL_SEC)
+        )
+        if should_broadcast:
+            self._last_ws_signature = signature
+            self._last_ws_broadcast_ts = now_ts
+            ws_manager.broadcast_from_thread(
+                classroom_id,
+                {
+                    "event": "TRACKS_UPDATED",
+                    "classroom_id": classroom_id,
+                    "tracks": active_tracks,
+                    "summary": summarize_tracks(active_tracks),
+                    "has_new_violation": has_new_violation,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                },
+            )
 
 
 worker_instance = MonitoringWorker()

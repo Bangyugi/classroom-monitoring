@@ -43,11 +43,13 @@ def stop_monitoring():
 
 @router.get("/monitoring/status")
 def get_monitoring_status():
+    tracks, summary = worker_instance.get_active_tracks_payload()
     return {
         "running": worker_instance.running,
         "classroom_id": worker_instance.classroom_id,
         "fps": worker_instance.fps,
-        "seat_states": worker_instance.get_seat_states(),
+        "tracks": tracks,
+        "summary": summary,
     }
 
 
