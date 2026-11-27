@@ -8,28 +8,40 @@ from backend.app.ai.types import (
     CameraProfile,
     PersonDetection,
     PhoneDetectionBox,
-    SeatPolygon,
-    SeatStatus,
     TrackRuntimeState,
+    TrackStatus,
 )
-from backend.app.ai.seat_mapper import assign_persons_to_seats, shoulder_metrics
-from backend.app.ai.pose_analyzer import PoseTimeTracker, evaluate_posture
+from backend.app.ai.pose_analyzer import PoseTimeTracker, evaluate_posture, shoulder_metrics
 from backend.app.ai.phone_detector import compute_smart_roi_crop, update_level2_verification
 
 STATUS_PRIORITY = {
-    SeatStatus.EMPTY: 0,
-    SeatStatus.NORMAL: 1,
-    SeatStatus.SUSPICIOUS: 2,
-    SeatStatus.VIOLATION: 3,
+    TrackStatus.NORMAL: 1,
+    TrackStatus.SUSPICIOUS: 2,
+    TrackStatus.VIOLATION: 3,
 }
 
 
+def format_subject_label(track_id: int) -> str:
+    return f"Học sinh #{track_id}"
+
+
+def summarize_tracks(tracks: list[dict]) -> dict[str, int]:
+    normal = sum(1 for t in tracks if t["status"] == TrackStatus.NORMAL.value)
+    suspicious = sum(1 for t in tracks if t["status"] == TrackStatus.SUSPICIOUS.value)
+    violation = sum(1 for t in tracks if t["status"] == TrackStatus.VIOLATION.value)
+    return {
+        "total": len(tracks),
+        "normal": normal,
+        "suspicious": suspicious,
+        "violation": violation,
+    }
+
+
 @dataclass
-class SeatStateEvent:
-    seat_id: int
-    seat_label: str
-    status: SeatStatus
-    track_id: int | None
+class TrackStateEvent:
+    track_id: int
+    subject_label: str
+    status: TrackStatus
     suspect_seconds: float
     confidence: float | None
     phone_box: tuple[float, float, float, float] | None
@@ -54,30 +66,27 @@ def compute_expanded_person_roi(
 class CascadeEngine:
     def __init__(
         self,
-        seats: list[SeatPolygon],
         profile: CameraProfile = CameraProfile.FRONT_VIEW,
         hold_seconds: float = 3.0,
         phone_conf_thres: float = 0.60,
+        single_person_assist: bool = False,
         phone_detect_fn: Callable[[np.ndarray, tuple[int, int, int, int], float], list[PhoneDetectionBox]] | None = None,
     ):
-        self.seats: list[SeatPolygon] = seats
         self.profile = profile
         self.hold_seconds = hold_seconds
         self.phone_conf_thres = phone_conf_thres
+        self.single_person_assist = single_person_assist
         self.phone_detect_fn = phone_detect_fn
         self.pose_tracker = PoseTimeTracker(profile=profile, hold_seconds=hold_seconds)
-        self.seat_statuses: dict[int, SeatStatus] = {s.seat_id: SeatStatus.EMPTY for s in seats}
+        self.track_statuses: dict[int, TrackStatus] = {}
 
     def update_config(
         self,
-        seats: list[SeatPolygon] | None = None,
         profile: CameraProfile | None = None,
         hold_seconds: float | None = None,
         phone_conf_thres: float | None = None,
+        single_person_assist: bool | None = None,
     ) -> None:
-        if seats is not None:
-            self.seats = seats
-            self.seat_statuses = {s.seat_id: SeatStatus.EMPTY for s in seats}
         if profile is not None:
             self.profile = profile
             self.pose_tracker.profile = profile
@@ -86,25 +95,49 @@ class CascadeEngine:
             self.pose_tracker.hold_seconds = hold_seconds
         if phone_conf_thres is not None:
             self.phone_conf_thres = phone_conf_thres
+        if single_person_assist is not None:
+            self.single_person_assist = single_person_assist
+
+    def get_active_tracks(self, max_absent_sec: float = 2.0) -> list[dict]:
+        active_states = [
+            st
+            for st in self.pose_tracker.tracks.values()
+            if st.absent_seconds <= max_absent_sec
+        ]
+        active_states.sort(
+            key=lambda st: (
+                -STATUS_PRIORITY[st.status],
+                -st.suspect_seconds,
+                st.track_id,
+            )
+        )
+        return [
+            {
+                "track_id": st.track_id,
+                "subject_label": format_subject_label(st.track_id),
+                "status": st.status.value,
+                "suspect_seconds": round(st.suspect_seconds, 1),
+                "confidence": round(st.last_confidence, 3) if st.last_confidence is not None else None,
+            }
+            for st in active_states
+        ]
 
     def process_detections(
         self, frame: np.ndarray, persons: list[PersonDetection], dt: float
-    ) -> list[SeatStateEvent]:
+    ) -> list[TrackStateEvent]:
         h, w = frame.shape[:2]
-        track_to_seat = assign_persons_to_seats(persons, self.seats, w, h)
         active_ids = {p.track_id for p in persons}
 
-        seat_best_track: dict[int, TrackRuntimeState] = {}
-
         primary_track_id: int | None = None
-        if len(self.seats) == 1 and persons:
+        if self.single_person_assist and persons:
             primary_track_id = max(
                 persons,
                 key=lambda p: (p.bbox_xyxy[2] - p.bbox_xyxy[0]) * (p.bbox_xyxy[3] - p.bbox_xyxy[1]),
             ).track_id
 
+        events: list[TrackStateEvent] = []
+
         for person in persons:
-            seat_id = track_to_seat.get(person.track_id)
             roi = compute_smart_roi_crop(person, self.profile, w, h)
             pre_phone_boxes: list[PhoneDetectionBox] | None = None
             visual_phone_hit = False
@@ -113,10 +146,8 @@ class CascadeEngine:
             kpts = person.keypoints_xyc
             both_wrists_occluded = (kpts[9][2] < 0.22) and (kpts[10][2] < 0.22)
 
-            # Trong chế độ 1x1 Webcam, chỉ quét sớm trên người chính diện duy nhất khi:
-            # - Tư thế đã nghi ngờ (is_posture_suspect), HOẶC cả 2 cổ tay đều khuất (có thể do điện thoại giơ ngang mặt che tay)
             if (
-                len(self.seats) == 1
+                self.single_person_assist
                 and person.track_id == primary_track_id
                 and self.phone_detect_fn is not None
                 and (is_posture_suspect or both_wrists_occluded)
@@ -135,7 +166,7 @@ class CascadeEngine:
                         pre_phone_boxes = []
 
             state = self.pose_tracker.update_track(
-                person, seat_id=seat_id, dt=dt, visual_phone_detected=visual_phone_hit
+                person, dt=dt, visual_phone_detected=visual_phone_hit
             )
             state.last_roi_box = roi
 
@@ -144,7 +175,7 @@ class CascadeEngine:
                 state.last_confidence = best_pre.confidence
                 state.last_phone_box = best_pre.bbox_xyxy
 
-            if state.status in (SeatStatus.SUSPICIOUS, SeatStatus.VIOLATION) and self.phone_detect_fn is not None:
+            if state.status in (TrackStatus.SUSPICIOUS, TrackStatus.VIOLATION) and self.phone_detect_fn is not None:
                 if pre_phone_boxes is not None:
                     phone_boxes = pre_phone_boxes
                 else:
@@ -153,43 +184,43 @@ class CascadeEngine:
                         fb_roi = compute_expanded_person_roi(person, w, h, scale=1.3)
                         if fb_roi != roi:
                             phone_boxes = self.phone_detect_fn(frame, fb_roi, self.phone_conf_thres)
-                req_hits = 1 if len(self.seats) == 1 else 2
+                req_hits = 1 if self.single_person_assist else 2
                 update_level2_verification(state, phone_boxes, conf_thres=self.phone_conf_thres, required_hits=req_hits)
 
-            if seat_id is not None:
-                prev_best = seat_best_track.get(seat_id)
-                if prev_best is None or (
-                    STATUS_PRIORITY[state.status],
-                    state.suspect_seconds,
-                ) > (
-                    STATUS_PRIORITY[prev_best.status],
-                    prev_best.suspect_seconds,
-                ):
-                    seat_best_track[seat_id] = state
-
-        self.pose_tracker.prune_absent_tracks(active_ids, dt=dt, max_absent_sec=30.0)
-
-        events: list[SeatStateEvent] = []
-        seat_map = {s.seat_id: s for s in self.seats}
-
-        for seat_id, seat_obj in seat_map.items():
-            best_track = seat_best_track.get(seat_id)
-            new_status = best_track.status if best_track is not None else SeatStatus.EMPTY
-            old_status = self.seat_statuses.get(seat_id, SeatStatus.EMPTY)
-            if new_status != old_status:
+            old_status = self.track_statuses.get(person.track_id, TrackStatus.NORMAL)
+            new_status = state.status
+            if person.track_id not in self.track_statuses:
+                self.track_statuses[person.track_id] = new_status
+                if new_status != TrackStatus.NORMAL:
+                    events.append(
+                        TrackStateEvent(
+                            track_id=person.track_id,
+                            subject_label=format_subject_label(person.track_id),
+                            status=new_status,
+                            suspect_seconds=round(state.suspect_seconds, 2),
+                            confidence=state.last_confidence,
+                            phone_box=state.last_phone_box,
+                            is_escalation=True,
+                        )
+                    )
+            elif new_status != old_status:
                 is_esc = STATUS_PRIORITY[new_status] > STATUS_PRIORITY[old_status]
-                self.seat_statuses[seat_id] = new_status
+                self.track_statuses[person.track_id] = new_status
                 events.append(
-                    SeatStateEvent(
-                        seat_id=seat_id,
-                        seat_label=seat_obj.label,
+                    TrackStateEvent(
+                        track_id=person.track_id,
+                        subject_label=format_subject_label(person.track_id),
                         status=new_status,
-                        track_id=best_track.track_id if best_track else None,
-                        suspect_seconds=round(best_track.suspect_seconds, 2) if best_track else 0.0,
-                        confidence=best_track.last_confidence if best_track else None,
-                        phone_box=best_track.last_phone_box if best_track else None,
+                        suspect_seconds=round(state.suspect_seconds, 2),
+                        confidence=state.last_confidence,
+                        phone_box=state.last_phone_box,
                         is_escalation=is_esc,
                     )
                 )
+
+        self.pose_tracker.prune_absent_tracks(active_ids, dt=dt, max_absent_sec=30.0)
+        for stale_tid in list(self.track_statuses.keys()):
+            if stale_tid not in self.pose_tracker.tracks:
+                self.track_statuses.pop(stale_tid, None)
 
         return events
