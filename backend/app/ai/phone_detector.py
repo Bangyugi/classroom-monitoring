@@ -71,6 +71,46 @@ def map_crop_box_to_frame(
     return (cx1 + rx1, cy1 + ry1, cx2 + rx1, cy2 + ry1)
 
 
+def filter_person_phone_boxes(
+    person: PersonDetection,
+    detections: list[PhoneDetectionBox],
+    profile: CameraProfile,
+) -> list[PhoneDetectionBox]:
+    """Lọc các hộp điện thoại thực sự thuộc về người này và có kích thước hợp lý."""
+    if not detections:
+        return []
+    bx1, by1, bx2, by2 = person.bbox_xyxy
+    bw_p = max(1.0, float(bx2 - bx1))
+    bh_p = max(1.0, float(by2 - by1))
+    (_, sh_y), sh_w, has_sh = shoulder_metrics(person)
+
+    kept: list[PhoneDetectionBox] = []
+    for det in detections:
+        px1, py1, px2, py2 = det.bbox_xyxy
+        pw = max(0.0, float(px2 - px1))
+        ph = max(0.0, float(py2 - py1))
+        pcx = (px1 + px2) * 0.5
+        pcy = (py1 + py2) * 0.5
+
+        if profile == CameraProfile.REAR_VIEW:
+            # 1. Sở hữu chặt theo hộp người để không nhận nhầm điện thoại của bàn kế bên
+            in_x = (bx1 - 0.06 * bw_p) <= pcx <= (bx2 + 0.06 * bw_p)
+            in_y = (by1 - 0.10 * bh_p) <= pcy <= (by2 + 0.10 * bh_p)
+            # 2. Kích thước thực tế điện thoại CCTV (GT p5..max: 11..61 px), chặn vở/sách lớn
+            max_side = min(0.38 * max(bw_p, bh_p), 65.0)
+            valid_size = (8.0 <= pw <= max_side) and (8.0 <= ph <= max_side)
+            # 3. Ở góc nhìn sau lưng, điện thoại không nằm trên đỉnh đầu/tóc
+            below_head = (not has_sh) or (pcy >= sh_y - 0.15 * sh_w)
+            if in_x and in_y and valid_size and below_head:
+                kept.append(det)
+        else:
+            in_x = (bx1 - 0.35 * bw_p) <= pcx <= (bx2 + 0.35 * bw_p)
+            in_y = (by1 - 0.15 * bh_p) <= pcy <= (by2 + 0.25 * bh_p)
+            if in_x and in_y:
+                kept.append(det)
+    return kept
+
+
 def update_level2_verification(
     state: TrackRuntimeState,
     detections: list[PhoneDetectionBox],

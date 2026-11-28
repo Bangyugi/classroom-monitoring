@@ -31,8 +31,8 @@ def seed_default_classrooms(db: Session) -> None:
         camera_source="datasets/processed/cctv_by_room/val/images",
         camera_profile="REAR_VIEW",
         frame_skip=1,
-        suspicious_hold_sec=2.0,
-        phone_conf_thres=0.45,
+        suspicious_hold_sec=1.5,
+        phone_conf_thres=0.55,
     )
     db.add_all([room1, room2])
     db.commit()

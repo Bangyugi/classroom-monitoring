@@ -12,7 +12,11 @@ from backend.app.ai.types import (
     TrackStatus,
 )
 from backend.app.ai.pose_analyzer import PoseTimeTracker, evaluate_posture, shoulder_metrics
-from backend.app.ai.phone_detector import compute_smart_roi_crop, update_level2_verification
+from backend.app.ai.phone_detector import (
+    compute_smart_roi_crop,
+    filter_person_phone_boxes,
+    update_level2_verification,
+)
 
 STATUS_PRIORITY = {
     TrackStatus.NORMAL: 1,
@@ -152,8 +156,9 @@ class CascadeEngine:
                 and self.phone_detect_fn is not None
                 and (is_posture_suspect or both_wrists_occluded)
             ):
-                pre_phone_boxes = self.phone_detect_fn(frame, roi, self.phone_conf_thres)
-                valid_pre = [d for d in (pre_phone_boxes or []) if d.confidence >= self.phone_conf_thres]
+                raw_pre = self.phone_detect_fn(frame, roi, self.phone_conf_thres)
+                pre_phone_boxes = filter_person_phone_boxes(person, raw_pre or [], self.profile)
+                valid_pre = [d for d in pre_phone_boxes if d.confidence >= self.phone_conf_thres]
                 if valid_pre:
                     (_, sh_y), sh_w, has_sh = shoulder_metrics(person)
                     best_pre = max(valid_pre, key=lambda d: d.confidence)
@@ -179,11 +184,13 @@ class CascadeEngine:
                 if pre_phone_boxes is not None:
                     phone_boxes = pre_phone_boxes
                 else:
-                    phone_boxes = self.phone_detect_fn(frame, roi, self.phone_conf_thres)
-                    if not phone_boxes:
+                    raw_boxes = self.phone_detect_fn(frame, roi, self.phone_conf_thres)
+                    phone_boxes = filter_person_phone_boxes(person, raw_boxes or [], self.profile)
+                    if not phone_boxes and self.profile != CameraProfile.REAR_VIEW:
                         fb_roi = compute_expanded_person_roi(person, w, h, scale=1.3)
                         if fb_roi != roi:
-                            phone_boxes = self.phone_detect_fn(frame, fb_roi, self.phone_conf_thres)
+                            fb_raw = self.phone_detect_fn(frame, fb_roi, self.phone_conf_thres)
+                            phone_boxes = filter_person_phone_boxes(person, fb_raw or [], self.profile)
                 req_hits = 1 if self.single_person_assist else 2
                 update_level2_verification(state, phone_boxes, conf_thres=self.phone_conf_thres, required_hits=req_hits)
 

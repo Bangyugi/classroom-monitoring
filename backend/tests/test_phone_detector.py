@@ -9,6 +9,7 @@ from backend.app.ai.types import (
 from backend.app.ai.phone_detector import (
     YoloPhoneDetector,
     compute_smart_roi_crop,
+    filter_person_phone_boxes,
     map_crop_box_to_frame,
     update_level2_verification,
 )
@@ -95,4 +96,23 @@ def test_yolo_phone_detector_resolves_weights_by_camera_profile(tmp_path):
 
     det_missing = YoloPhoneDetector(weights_path="yolov8n.pt", cctv_weights_path=str(tmp_path / "missing.pt"))
     assert det_missing._resolve_weights(CameraProfile.REAR_VIEW) == "yolov8n.pt"
+
+
+def test_filter_person_phone_boxes_rejects_neighbor_notebook_and_head_in_rear_view():
+    kpts = np.zeros((17, 3), dtype=np.float32)
+    kpts[5] = (450, 300, 0.9)
+    kpts[6] = (550, 300, 0.9)
+    person = PersonDetection(track_id=10, bbox_xyxy=(420, 220, 580, 440), keypoints_xyc=kpts)
+
+    valid_phone = PhoneDetectionBox(bbox_xyxy=(480, 330, 515, 360), confidence=0.72)       # 35x30 px inside person
+    neighbor_phone = PhoneDetectionBox(bbox_xyxy=(640, 330, 675, 360), confidence=0.80)    # outside person's bbox
+    big_notebook = PhoneDetectionBox(bbox_xyxy=(450, 320, 540, 410), confidence=0.78)      # 90x90 px oversized notebook
+    on_head = PhoneDetectionBox(bbox_xyxy=(485, 225, 515, 250), confidence=0.65)           # above shoulder/on head
+
+    kept = filter_person_phone_boxes(
+        person,
+        [valid_phone, neighbor_phone, big_notebook, on_head],
+        CameraProfile.REAR_VIEW,
+    )
+    assert kept == [valid_phone]
 
