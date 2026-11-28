@@ -129,21 +129,27 @@ def evaluate_rear_view(person: PersonDetection) -> tuple[bool, float]:
     if ears_y:
         head_top_y = sum(ears_y) / len(ears_y)
         r_rear = (sh_y - head_top_y) / sh_w
-        is_head_drop = r_rear < 0.40
+        is_head_drop = r_rear < 0.58
     else:
         r_rear = (sh_y - float(y1)) / sh_w
-        is_head_drop = r_rear < 0.70
+        is_head_drop = r_rear < 0.75
 
-    min_sh_x = min(float(kpts[5][0]), float(kpts[6][0])) - 0.35 * sh_w
-    max_sh_x = max(float(kpts[5][0]), float(kpts[6][0])) + 0.35 * sh_w
+    min_sh_x = min(float(kpts[5][0]), float(kpts[6][0])) - 0.55 * sh_w
+    max_sh_x = max(float(kpts[5][0]), float(kpts[6][0])) + 0.55 * sh_w
 
     arms_inward = False
+    any_arm_visible = False
     for idx in (7, 8, 9, 10):
         pt = kpts[idx]
-        if pt[2] >= ARM_KP_CONF and float(pt[1]) > sh_y + 0.12 * sh_w:
-            if min_sh_x <= float(pt[0]) <= max_sh_x:
+        if pt[2] >= ARM_KP_CONF:
+            any_arm_visible = True
+            if float(pt[1]) > sh_y - 0.05 * sh_w and min_sh_x <= float(pt[0]) <= max_sh_x:
                 arms_inward = True
                 break
+
+    # Ở góc CCTV phía sau, tay cầm điện thoại trước ngực/bụng thường bị chính lưng che khuất hoàn toàn
+    if not arms_inward and not any_arm_visible and r_rear < 0.54:
+        arms_inward = True
 
     return bool(is_head_drop and arms_inward), float(r_rear)
 

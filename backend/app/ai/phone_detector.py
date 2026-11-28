@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 import numpy as np
 from backend.app.ai.types import (
     CameraProfile,
@@ -22,6 +23,17 @@ def compute_smart_roi_crop(
     bbox_w = max(1.0, float(bx2 - bx1))
     bbox_h = max(1.0, float(by2 - by1))
     kpts = person.keypoints_xyc
+
+    if profile == CameraProfile.REAR_VIEW:
+        # Ở góc camera sau lưng CCTV, điện thoại nằm trên mặt bàn/trong tay phía trước thân trên
+        cx = (bx1 + bx2) * 0.5
+        cy = min(by2, by1 + 0.45 * bbox_h)
+        side = max(2.6 * sh_w, bbox_w * 1.45, bbox_h * 1.25, 280.0)
+        x1 = int(max(0, cx - side * 0.5))
+        y1 = int(max(0, cy - side * 0.5))
+        x2 = int(min(frame_w, cx + side * 0.5))
+        y2 = int(min(frame_h, cy + side * 0.5))
+        return x1, y1, x2, y2
 
     vis_wrists = [kpts[i] for i in (9, 10) if kpts[i][2] >= ARM_KP_CONF]
     if vis_wrists:
@@ -91,28 +103,51 @@ def update_level2_verification(
 
 
 class YoloPhoneDetector:
-    """Wrapper chạy YOLOv8n trên vùng ROI Crop (hỗ trợ cả model COCO lớp 67 và model fine-tuned lớp 0)."""
+    """Wrapper chạy YOLOv8n trên vùng ROI Crop (tự chọn model CCTV fine-tuned cho REAR_VIEW và COCO cho FRONT_VIEW)."""
 
-    def __init__(self, weights_path: str = "yolov8n.pt"):
+    def __init__(
+        self,
+        weights_path: str = "yolov8n.pt",
+        cctv_weights_path: str | None = None,
+    ):
         self.weights_path = weights_path
-        self._model = None
+        self.cctv_weights_path = cctv_weights_path
+        self._models: dict[str, object] = {}
 
-    def _ensure_loaded(self):
-        if self._model is None:
+    def _resolve_weights(self, profile: CameraProfile | None = None) -> str:
+        if (
+            profile == CameraProfile.REAR_VIEW
+            and self.cctv_weights_path
+            and Path(self.cctv_weights_path).is_file()
+        ):
+            return self.cctv_weights_path
+        return self.weights_path
+
+    def _get_model(self, weights: str):
+        model = self._models.get(weights)
+        if model is None:
             from ultralytics import YOLO
-            self._model = YOLO(self.weights_path)
+            model = YOLO(weights)
+            self._models[weights] = model
+        return model
 
     def detect_on_roi(
-        self, frame: np.ndarray, roi_xyxy: tuple[int, int, int, int], conf_thres: float = 0.40
+        self,
+        frame: np.ndarray,
+        roi_xyxy: tuple[int, int, int, int],
+        conf_thres: float = 0.40,
+        profile: CameraProfile | None = None,
     ) -> list[PhoneDetectionBox]:
-        self._ensure_loaded()
         x1, y1, x2, y2 = roi_xyxy
         if x2 <= x1 or y2 <= y1:
             return []
+        weights = self._resolve_weights(profile)
+        model = self._get_model(weights)
         crop = frame[y1:y2, x1:x2]
-        nc = len(self._model.names)
+        nc = len(model.names)
         target_classes = [0] if nc == 1 else [67]
-        results = self._model.predict(crop, conf=conf_thres, classes=target_classes, imgsz=480, verbose=False)
+        infer_imgsz = 320 if nc == 1 else 480
+        results = model.predict(crop, conf=conf_thres, classes=target_classes, imgsz=infer_imgsz, verbose=False)
         boxes: list[PhoneDetectionBox] = []
         if results and len(results[0].boxes) > 0:
             for b in results[0].boxes:

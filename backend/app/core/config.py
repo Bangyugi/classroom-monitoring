@@ -26,8 +26,10 @@ def _resolve_default_database_url() -> str:
 
 DATABASE_URL = _resolve_default_database_url()
 POSE_WEIGHTS = os.getenv("POSE_WEIGHTS", "yolov8n-pose.pt")
+COCO_PHONE_WEIGHTS = os.getenv("COCO_PHONE_WEIGHTS", "yolov8n.pt")
+CCTV_PHONE_WEIGHTS = os.getenv("CCTV_PHONE_WEIGHTS", str(MODELS_DIR / "yolov8n_cctv.pt"))
 PHONE_WEIGHTS = os.getenv(
     "PHONE_WEIGHTS",
-    str(MODELS_DIR / "yolov8n_cctv.pt") if (MODELS_DIR / "yolov8n_cctv.pt").exists() else "yolov8n.pt",
+    CCTV_PHONE_WEIGHTS if Path(CCTV_PHONE_WEIGHTS).exists() else COCO_PHONE_WEIGHTS,
 )
 

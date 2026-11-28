@@ -109,6 +109,28 @@ def test_rear_view_head_drop_and_arms_inward_is_suspect():
     assert is_suspect
 
 
+def test_rear_view_cctv_angled_bowed_head_is_suspect_and_upright_is_normal():
+    # Góc CCTV từ trên cao nhìn xuống: sinh viên cúi xem điện thoại có r_rear ~ 0.52 (thấy tai)
+    kpts_bowed = np.zeros((17, 3), dtype=np.float32)
+    kpts_bowed[3] = (500, 248, 0.9)  # ear: (300 - 248) / 100 = 0.52 < 0.58
+    kpts_bowed[5] = (450, 300, 0.9)
+    kpts_bowed[6] = (550, 300, 0.9)
+    kpts_bowed[7] = (440, 340, 0.8)
+    bowed = PersonDetection(track_id=3, bbox_xyxy=(420, 210, 580, 460), keypoints_xyc=kpts_bowed)
+    is_susp, _ = evaluate_posture(bowed, CameraProfile.REAR_VIEW)
+    assert is_susp
+
+    # Sinh viên ngồi thẳng lưng nhìn bảng ở góc CCTV: r_rear ~ 0.72 -> bình thường
+    kpts_up = np.zeros((17, 3), dtype=np.float32)
+    kpts_up[3] = (500, 228, 0.9)  # ear: (300 - 228) / 100 = 0.72 >= 0.58
+    kpts_up[5] = (450, 300, 0.9)
+    kpts_up[6] = (550, 300, 0.9)
+    kpts_up[7] = (470, 350, 0.8)
+    upright = PersonDetection(track_id=4, bbox_xyxy=(420, 190, 580, 460), keypoints_xyc=kpts_up)
+    is_susp_up, _ = evaluate_posture(upright, CameraProfile.REAR_VIEW)
+    assert not is_susp_up
+
+
 def test_time_window_tracker_triggers_suspicious_after_hold_seconds():
     tracker = PoseTimeTracker(profile=CameraProfile.FRONT_VIEW, hold_seconds=3.0)
     suspect_person = build_front_person(nose_y=280, l_wrist=(480, 360, 0.9), r_wrist=(520, 360, 0.9))

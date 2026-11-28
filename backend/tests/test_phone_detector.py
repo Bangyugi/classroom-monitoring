@@ -7,6 +7,7 @@ from backend.app.ai.types import (
     TrackRuntimeState,
 )
 from backend.app.ai.phone_detector import (
+    YoloPhoneDetector,
     compute_smart_roi_crop,
     map_crop_box_to_frame,
     update_level2_verification,
@@ -82,4 +83,16 @@ def test_update_level2_verification_resets_violation_to_normal_when_phone_and_po
     assert state.suspect_seconds == 0.0
     assert state.last_phone_box is None
     assert state.last_confidence is None
+
+
+def test_yolo_phone_detector_resolves_weights_by_camera_profile(tmp_path):
+    fake_cctv = tmp_path / "yolov8n_cctv.pt"
+    fake_cctv.write_bytes(b"weights")
+    det = YoloPhoneDetector(weights_path="yolov8n.pt", cctv_weights_path=str(fake_cctv))
+    assert det._resolve_weights(CameraProfile.REAR_VIEW) == str(fake_cctv)
+    assert det._resolve_weights(CameraProfile.FRONT_VIEW) == "yolov8n.pt"
+    assert det._resolve_weights(None) == "yolov8n.pt"
+
+    det_missing = YoloPhoneDetector(weights_path="yolov8n.pt", cctv_weights_path=str(tmp_path / "missing.pt"))
+    assert det_missing._resolve_weights(CameraProfile.REAR_VIEW) == "yolov8n.pt"
 

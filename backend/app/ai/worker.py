@@ -8,7 +8,13 @@ import time
 import cv2
 import numpy as np
 
-from backend.app.core.config import PHONE_WEIGHTS, POSE_WEIGHTS, ROOT_DIR, SNAPSHOTS_DIR
+from backend.app.core.config import (
+    CCTV_PHONE_WEIGHTS,
+    COCO_PHONE_WEIGHTS,
+    POSE_WEIGHTS,
+    ROOT_DIR,
+    SNAPSHOTS_DIR,
+)
 from backend.app.core.database import SessionLocal
 from backend.app.models.entities import Classroom, ViolationLog
 from backend.app.ai.types import CameraProfile, PersonDetection, TrackStatus
@@ -40,7 +46,10 @@ class MonitoringWorker:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._pose_model = None
-        self._phone_detector = YoloPhoneDetector(weights_path=PHONE_WEIGHTS)
+        self._phone_detector = YoloPhoneDetector(
+            weights_path=COCO_PHONE_WEIGHTS,
+            cctv_weights_path=CCTV_PHONE_WEIGHTS,
+        )
         self._last_snapshot_ts: dict[tuple[int, str], float] = {}
         self._last_ws_signature: tuple[tuple[int, str], ...] = ()
         self._last_ws_broadcast_ts: float = 0.0
@@ -113,7 +122,7 @@ class MonitoringWorker:
                     frame = cv2.imread(str(imgs[idx % len(imgs)]))
                     idx += 1
                     if frame is not None:
-                        for _ in range(3):
+                        for _ in range(6):
                             if not self.running:
                                 break
                             yield frame
@@ -131,9 +140,20 @@ class MonitoringWorker:
             yield frame
         cap.release()
 
-    def _extract_persons(self, frame: np.ndarray) -> list[PersonDetection]:
+    def _extract_persons(
+        self, frame: np.ndarray, profile: CameraProfile = CameraProfile.FRONT_VIEW
+    ) -> list[PersonDetection]:
         self._ensure_pose_model()
-        results = self._pose_model.track(frame, persist=True, tracker="bytetrack.yaml", verbose=False)
+        infer_imgsz = 960 if profile == CameraProfile.REAR_VIEW else 640
+        infer_conf = 0.18 if profile == CameraProfile.REAR_VIEW else 0.25
+        results = self._pose_model.track(
+            frame,
+            persist=True,
+            tracker="bytetrack.yaml",
+            imgsz=infer_imgsz,
+            conf=infer_conf,
+            verbose=False,
+        )
         persons: list[PersonDetection] = []
         if not results or results[0].boxes is None or results[0].keypoints is None:
             return persons
@@ -158,13 +178,16 @@ class MonitoringWorker:
                 return
             camera_source = room.camera_source
             frame_skip = max(1, room.frame_skip)
+            profile = CameraProfile(room.camera_profile)
             with self._lock:
                 self.engine = CascadeEngine(
-                    profile=CameraProfile(room.camera_profile),
+                    profile=profile,
                     hold_seconds=room.suspicious_hold_sec,
                     phone_conf_thres=room.phone_conf_thres,
                     single_person_assist=(camera_source == "0"),
-                    phone_detect_fn=self._phone_detector.detect_on_roi,
+                    phone_detect_fn=lambda f, roi, conf: self._phone_detector.detect_on_roi(
+                        f, roi, conf, profile=self.engine.profile if self.engine else profile
+                    ),
                 )
 
         frame_idx = 0
@@ -187,7 +210,8 @@ class MonitoringWorker:
                 dt = min(1.0, max(0.05, now - last_proc_ts))
                 last_proc_ts = now
 
-                last_persons = self._extract_persons(frame)
+                active_profile = self.engine.profile if self.engine else profile
+                last_persons = self._extract_persons(frame, profile=active_profile)
                 with self._lock:
                     if not self.running or self.engine is None or self.classroom_id != classroom_id:
                         break
