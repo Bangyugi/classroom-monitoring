@@ -1,3 +1,128 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+:root {
+  /* Core Surfaces */
+  --color-canvas: #F4F6F9;
+  --color-surface: #FFFFFF;
+  --color-surface-subtle: #F8FAFC;
+  --color-viewport: #0D1117;
+  --color-viewport-bar: #161B22;
+
+  /* Borders & Hairlines */
+  --color-line: #E2E7EE;
+  --color-line-strong: #CBD5E1;
+
+  /* Ink Hierarchy */
+  --color-ink: #111827;
+  --color-ink-secondary: #374151;
+  --color-ink-muted: #5B667A;
+
+  /* Primary Brand — Academic Cobalt */
+  --color-brand: #1B4FD8;
+  --color-brand-hover: #153EB0;
+  --color-brand-soft: #EEF3FF;
+  --color-brand-border: #C7D7FE;
+
+  /* Disciplined Semantic Alert Tokens */
+  --color-status-ok: #15694B;
+  --color-status-ok-soft: #ECFDF5;
+  --color-status-ok-border: #A7F3D0;
+
+  --color-status-warn: #9A5B00;
+  --color-status-warn-soft: #FFFBEB;
+  --color-status-warn-border: #FDE68A;
+
+  --color-status-alert: #B91C1C;
+  --color-status-alert-soft: #FEF2F2;
+  --color-status-alert-border: #FECACA;
+}
+
+@layer base {
+  html {
+    font-family: "Be Vietnam Pro", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    color: var(--color-ink);
+    background-color: var(--color-canvas);
+  }
+
+  button,
+  select,
+  input {
+    @apply focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-1;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Restrained custom scrollbars for inspector panes */
+.panel-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: #CBD5E1 transparent;
+}
+
+.panel-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.panel-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.panel-scroll::-webkit-scrollbar-thumb {
+  background-color: #CBD5E1;
+  border-radius: 9999px;
+}
+
+.panel-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: #94A3B8;
+}
+
+/* Custom precision range input */
+input[type="range"].control-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 9999px;
+  background: #DCE3EC;
+  cursor: pointer;
+}
+
+input[type="range"].control-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--color-brand);
+  border: 2px solid #FFFFFF;
+  box-shadow: 0 1px 3px rgba(17, 24, 39, 0.25);
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+
+input[type="range"].control-slider::-webkit-slider-thumb:hover {
+  background: var(--color-brand-hover);
+  transform: scale(1.08);
+}
+
+input[type="range"].control-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--color-brand);
+  border: 2px solid #FFFFFF;
+  box-shadow: 0 1px 3px rgba(17, 24, 39, 0.25);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

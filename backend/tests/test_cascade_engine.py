@@ -195,3 +195,42 @@ def test_render_annotated_frame_without_seats_runs_cleanly():
     rendered = render_annotated_frame(frame, engine.pose_tracker.tracks, [person])
     assert rendered.shape == frame.shape
     assert int(rendered.sum()) > 0
+
+
+def test_cascade_round_robin_caps_level2_calls_per_frame_under_heavy_load():
+    called_frames: list[int] = []
+
+    def fake_phone_detector(frame, roi_xyxy, conf_thres):
+        called_frames.append(1)
+        return []
+
+    engine = CascadeEngine(
+        profile=CameraProfile.REAR_VIEW,
+        hold_seconds=1.0,
+        phone_conf_thres=0.55,
+        max_level2_per_frame=6,
+        phone_detect_fn=fake_phone_detector,
+    )
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+
+    # Create 15 leaning rear-view students
+    persons = []
+    for i in range(15):
+        kpts = np.zeros((17, 3), dtype=np.float32)
+        cx = 100 + i * 70
+        kpts[3] = (cx - 10, 285, 0.8)
+        kpts[4] = (cx + 10, 285, 0.8)
+        kpts[5] = (cx - 25, 300, 0.9)
+        kpts[6] = (cx + 25, 300, 0.9)
+        kpts[7] = (cx - 15, 330, 0.8)
+        kpts[8] = (cx + 15, 330, 0.8)
+        persons.append(PersonDetection(track_id=i + 1, bbox_xyxy=(cx - 35, 250, cx + 35, 420), keypoints_xyc=kpts))
+
+    # After 1.2s, all 15 enter SUSPICIOUS; Level 2 must be strictly capped at 6 calls per AI frame
+    engine.process_detections(frame, persons, dt=1.2)
+    assert len(called_frames) == 6
+
+    # Next AI frame rotates to the next 6 tracks
+    called_frames.clear()
+    engine.process_detections(frame, persons, dt=0.2)
+    assert len(called_frames) == 6

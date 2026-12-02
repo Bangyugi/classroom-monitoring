@@ -116,3 +116,45 @@ def test_filter_person_phone_boxes_rejects_neighbor_notebook_and_head_in_rear_vi
     )
     assert kept == [valid_phone]
 
+
+def test_update_level2_verification_hysteresis_prevents_flicker():
+    state = TrackRuntimeState(
+        track_id=1,
+        suspect_seconds=3.5,
+        is_posture_suspect=True,
+        status=TrackStatus.SUSPICIOUS,
+    )
+    # Xác nhận vi phạm ở ngưỡng 0.50 với cửa sổ giữ trạng thái 1.8s
+    update_level2_verification(
+        state,
+        [PhoneDetectionBox(bbox_xyxy=(500, 400, 530, 440), confidence=0.55)],
+        conf_thres=0.50,
+        required_hits=1,
+        dt=0.2,
+        hold_seconds=1.8,
+    )
+    assert state.status == TrackStatus.VIOLATION
+
+    # Mất tín hiệu điện thoại tạm thời 0.5s (trong cửa sổ 1.8s) -> vẫn giữ VIOLATION, không nháy về SUSPICIOUS
+    update_level2_verification(state, [], conf_thres=0.50, required_hits=1, dt=0.5, hold_seconds=1.8)
+    assert state.status == TrackStatus.VIOLATION
+
+    # Độ tin cậy dao động nhẹ xuống 0.40 (>= 0.50 * 0.75 = 0.375) -> tiếp tục giữ VIOLATION và làm mới hold_seconds
+    update_level2_verification(
+        state,
+        [PhoneDetectionBox(bbox_xyxy=(500, 400, 530, 440), confidence=0.40)],
+        conf_thres=0.50,
+        required_hits=1,
+        dt=0.2,
+        hold_seconds=1.8,
+    )
+    assert state.status == TrackStatus.VIOLATION
+    assert state.phone_hold_seconds == 1.8
+
+    # Mất hẳn tín hiệu vượt quá 1.8s -> hạ sạch về SUSPICIOUS
+    update_level2_verification(state, [], conf_thres=0.50, required_hits=1, dt=2.0, hold_seconds=1.8)
+    update_level2_verification(state, [], conf_thres=0.50, required_hits=1, dt=0.2, hold_seconds=1.8)
+    update_level2_verification(state, [], conf_thres=0.50, required_hits=1, dt=0.2, hold_seconds=1.8)
+    assert state.status == TrackStatus.SUSPICIOUS
+
+

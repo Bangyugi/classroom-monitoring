@@ -42,3 +42,4 @@ class TrackRuntimeState:
     last_snapshot_ts: float = 0.0
     head_ratio: float = 0.0
     absent_seconds: float = 0.0
+    phone_hold_seconds: float = 0.0

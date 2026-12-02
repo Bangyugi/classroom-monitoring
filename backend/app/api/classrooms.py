@@ -30,7 +30,7 @@ def seed_default_classrooms(db: Session) -> None:
         name="Phòng A1-310 CCTV (REAR_VIEW)",
         camera_source="datasets/processed/cctv_by_room/val/images",
         camera_profile="REAR_VIEW",
-        frame_skip=1,
+        frame_skip=2,
         suspicious_hold_sec=1.5,
         phone_conf_thres=0.55,
     )

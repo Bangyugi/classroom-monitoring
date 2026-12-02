@@ -84,17 +84,18 @@ def evaluate_level2_on_cctv_val(root: Path) -> dict[str, dict[str, float]]:
         ft_roi_preds: list[tuple[float, float, float, float]] = []
         for gx1, gy1, gx2, gy2 in gt_boxes:
             cx, cy = (gx1 + gx2) * 0.5, (gy1 + gy2) * 0.5
-            rx1, ry1 = int(max(0, cx - 140)), int(max(0, cy - 140))
-            rx2, ry2 = int(min(w, cx + 140)), int(min(h, cy + 140))
+            rx1 = int(min(max(0, cx - 160), max(0, w - 320)))
+            ry1 = int(min(max(0, cy - 160), max(0, h - 320)))
+            rx2, ry2 = int(min(w, rx1 + 320)), int(min(h, ry1 + 320))
             crop = frame[ry1:ry2, rx1:rx2]
 
-            rc_coco = coco_model.predict(crop, conf=0.25, classes=[67], verbose=False)
+            rc_coco = coco_model.predict(crop, conf=0.25, classes=[67], imgsz=480, verbose=False)
             if rc_coco and len(rc_coco[0].boxes) > 0:
                 for b in rc_coco[0].boxes:
                     bx1, by1, bx2, by2 = [float(v) for v in b.xyxy[0].tolist()]
                     coco_roi_preds.append((bx1 + rx1, by1 + ry1, bx2 + rx1, by2 + ry1))
 
-            rc_ft = ft_model.predict(crop, conf=0.35, classes=ft_classes, verbose=False)
+            rc_ft = ft_model.predict(crop, conf=0.55, classes=ft_classes, imgsz=320, verbose=False)
             if rc_ft and len(rc_ft[0].boxes) > 0:
                 for b in rc_ft[0].boxes:
                     bx1, by1, bx2, by2 = [float(v) for v in b.xyxy[0].tolist()]

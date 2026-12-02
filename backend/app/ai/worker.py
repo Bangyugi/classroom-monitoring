@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import re
 import threading
@@ -25,6 +26,9 @@ from backend.app.api.ws import ws_manager
 
 SNAPSHOT_COOLDOWN_SEC = 10.0
 WS_SYNC_INTERVAL_SEC = 0.5
+LOG_LEVEL1_SNAPSHOTS = os.getenv("LOG_LEVEL1_SNAPSHOTS", "0") == "1"
+RTSP_FFMPEG_OPTIONS = "rtsp_transport;tcp|stimeout;5000000|max_delay;500000"
+RTSP_MAX_CONSECUTIVE_FAILURES = 15
 
 
 def _natural_frame_sort_key(path: Path) -> tuple[str, int, str]:
@@ -129,16 +133,116 @@ class MonitoringWorker:
                             time.sleep(0.15)
                 return
 
-        cap = cv2.VideoCapture(src)
+        is_rtsp = isinstance(src, str) and src.lower().startswith("rtsp://")
+
+        def _open_capture():
+            if is_rtsp:
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = RTSP_FFMPEG_OPTIONS
+                c = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
+                c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                return c
+            if isinstance(src, int):
+                c = cv2.VideoCapture(src, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(src)
+                if not c.isOpened() and os.name == "nt":
+                    c.release()
+                    c = cv2.VideoCapture(src)
+                if c.isOpened():
+                    c.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                    c.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+                    c.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+                    c.set(cv2.CAP_PROP_FPS, 30)
+                return c
+            return cv2.VideoCapture(src)
+
+        cap = _open_capture()
+        consecutive_failures = 0
+        reconnect_backoff = 0.5
         while self.running:
             ok, frame = cap.read()
             if not ok or frame is None:
-                if not isinstance(src, int):
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                time.sleep(0.1)
+                consecutive_failures += 1
+                if is_rtsp:
+                    if consecutive_failures >= RTSP_MAX_CONSECUTIVE_FAILURES or not cap.isOpened():
+                        cap.release()
+                        time.sleep(reconnect_backoff)
+                        reconnect_backoff = min(5.0, reconnect_backoff * 1.5)
+                        cap = _open_capture()
+                        consecutive_failures = 0
+                    else:
+                        time.sleep(0.05)
+                else:
+                    if not isinstance(src, int):
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    time.sleep(0.1)
                 continue
+            consecutive_failures = 0
+            reconnect_backoff = 0.5
             yield frame
         cap.release()
+
+    @staticmethod
+    def _box_iou_and_containment(
+        a: tuple[float, float, float, float],
+        b: tuple[float, float, float, float],
+    ) -> tuple[float, float]:
+        ix1 = max(a[0], b[0])
+        iy1 = max(a[1], b[1])
+        ix2 = min(a[2], b[2])
+        iy2 = min(a[3], b[3])
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0.0:
+            return 0.0, 0.0
+        area_a = max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
+        area_b = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+        iou = inter / (area_a + area_b - inter)
+        containment = inter / min(area_a, area_b)
+        return iou, containment
+
+    @staticmethod
+    def _same_person_anchor(a: PersonDetection, b: PersonDetection) -> bool:
+        """Kiểm tra 2 khung có cùng một người (vai/đầu trùng vị trí) để tránh gộp nhầm 2 học sinh ngồi trước-sau."""
+        anchors: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        for idx in (0, 5, 6):
+            ka, kb = a.keypoints_xyc[idx], b.keypoints_xyc[idx]
+            if ka[2] >= 0.30 and kb[2] >= 0.30:
+                anchors.append(((float(ka[0]), float(ka[1])), (float(kb[0]), float(kb[1]))))
+        if not anchors:
+            # Nếu 1 khung không có keypoint rõ ràng nhưng lồng gần trọn vào khung kia theo cùng cạnh trên
+            min_w = min(a.bbox_xyxy[2] - a.bbox_xyxy[0], b.bbox_xyxy[2] - b.bbox_xyxy[0])
+            top_diff = abs(a.bbox_xyxy[1] - b.bbox_xyxy[1])
+            left_diff = abs(a.bbox_xyxy[0] - b.bbox_xyxy[0])
+            return top_diff <= 0.20 * min_w and left_diff <= 0.20 * min_w
+
+        min_w = max(1.0, min(a.bbox_xyxy[2] - a.bbox_xyxy[0], b.bbox_xyxy[2] - b.bbox_xyxy[0]))
+        avg_dist = sum(
+            ((p1[0] - p2[0]) ** 2 + (p1[1] - p2[1]) ** 2) ** 0.5 for p1, p2 in anchors
+        ) / len(anchors)
+        return avg_dist <= 0.25 * min_w
+
+    def _dedupe_overlapping_persons(
+        self,
+        candidates: list[tuple[float, PersonDetection]],
+    ) -> list[PersonDetection]:
+        # Ưu tiên khung có độ tin cậy cao hơn (nếu đang là track đã được theo dõi trước đó thì giữ ổn định ID)
+        existing_ids = set(self.engine.pose_tracker.tracks.keys()) if self.engine else set()
+        candidates.sort(
+            key=lambda item: (
+                item[1].track_id in existing_ids,
+                item[0],
+            ),
+            reverse=True,
+        )
+        kept: list[PersonDetection] = []
+        for _, cand in candidates:
+            is_dup = False
+            for prev in kept:
+                iou, containment = self._box_iou_and_containment(cand.bbox_xyxy, prev.bbox_xyxy)
+                if iou >= 0.55 or (containment >= 0.78 and self._same_person_anchor(cand, prev)):
+                    is_dup = True
+                    break
+            if not is_dup:
+                kept.append(cand)
+        return kept
 
     def _extract_persons(
         self, frame: np.ndarray, profile: CameraProfile = CameraProfile.FRONT_VIEW
@@ -152,23 +256,30 @@ class MonitoringWorker:
             tracker="bytetrack.yaml",
             imgsz=infer_imgsz,
             conf=infer_conf,
+            iou=0.45,
             verbose=False,
         )
-        persons: list[PersonDetection] = []
+        candidates: list[tuple[float, PersonDetection]] = []
         if not results or results[0].boxes is None or results[0].keypoints is None:
-            return persons
+            return []
 
         boxes = results[0].boxes
         kpts_all = results[0].keypoints.data.cpu().numpy()
         ids = boxes.id.cpu().numpy().astype(int) if boxes.id is not None else list(range(1, len(boxes) + 1))
+        confs = boxes.conf.cpu().numpy().tolist() if boxes.conf is not None else [1.0] * len(ids)
 
         for idx, track_id in enumerate(ids):
             xyxy = tuple(float(v) for v in boxes.xyxy[idx].cpu().numpy().tolist())
             kpts = kpts_all[idx]
             if kpts.shape[1] == 2:
                 kpts = np.hstack([kpts, np.ones((kpts.shape[0], 1), dtype=np.float32)])
-            persons.append(PersonDetection(track_id=int(track_id), bbox_xyxy=xyxy, keypoints_xyc=kpts))
-        return persons
+            candidates.append(
+                (
+                    float(confs[idx]),
+                    PersonDetection(track_id=int(track_id), bbox_xyxy=xyxy, keypoints_xyc=kpts),
+                )
+            )
+        return self._dedupe_overlapping_persons(candidates)
 
     def _run_loop(self, classroom_id: int):
         with SessionLocal() as db:
@@ -248,9 +359,14 @@ class MonitoringWorker:
         has_new_violation = False
 
         if events:
+            persisted_levels = (
+                (TrackStatus.SUSPICIOUS, TrackStatus.VIOLATION)
+                if LOG_LEVEL1_SNAPSHOTS
+                else (TrackStatus.VIOLATION,)
+            )
             with SessionLocal() as db:
                 for ev in events:
-                    if ev.is_escalation and ev.status in (TrackStatus.SUSPICIOUS, TrackStatus.VIOLATION):
+                    if ev.is_escalation and ev.status in persisted_levels:
                         key = (ev.track_id, ev.status.value)
                         last_ts = self._last_snapshot_ts.get(key, 0.0)
                         if (now_ts - last_ts) >= SNAPSHOT_COOLDOWN_SEC:

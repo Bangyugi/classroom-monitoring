@@ -74,15 +74,18 @@ class CascadeEngine:
         hold_seconds: float = 3.0,
         phone_conf_thres: float = 0.60,
         single_person_assist: bool = False,
+        max_level2_per_frame: int = 6,
         phone_detect_fn: Callable[[np.ndarray, tuple[int, int, int, int], float], list[PhoneDetectionBox]] | None = None,
     ):
         self.profile = profile
         self.hold_seconds = hold_seconds
         self.phone_conf_thres = phone_conf_thres
         self.single_person_assist = single_person_assist
+        self.max_level2_per_frame = max(1, int(max_level2_per_frame))
         self.phone_detect_fn = phone_detect_fn
         self.pose_tracker = PoseTimeTracker(profile=profile, hold_seconds=hold_seconds)
         self.track_statuses: dict[int, TrackStatus] = {}
+        self._l2_rr_cursor: int = 0
 
     def update_config(
         self,
@@ -140,6 +143,7 @@ class CascadeEngine:
             ).track_id
 
         events: list[TrackStateEvent] = []
+        l2_candidates: list[tuple[PersonDetection, TrackRuntimeState, tuple[int, int, int, int], list[PhoneDetectionBox] | None]] = []
 
         for person in persons:
             roi = compute_smart_roi_crop(person, self.profile, w, h)
@@ -150,15 +154,22 @@ class CascadeEngine:
             kpts = person.keypoints_xyc
             both_wrists_occluded = (kpts[9][2] < 0.22) and (kpts[10][2] < 0.22)
 
+            prev_state = self.pose_tracker.tracks.get(person.track_id)
+            pre_conf = (
+                max(0.15, self.phone_conf_thres * 0.75)
+                if (prev_state and prev_state.status == TrackStatus.VIOLATION)
+                else self.phone_conf_thres
+            )
+
             if (
                 self.single_person_assist
                 and person.track_id == primary_track_id
                 and self.phone_detect_fn is not None
                 and (is_posture_suspect or both_wrists_occluded)
             ):
-                raw_pre = self.phone_detect_fn(frame, roi, self.phone_conf_thres)
+                raw_pre = self.phone_detect_fn(frame, roi, pre_conf)
                 pre_phone_boxes = filter_person_phone_boxes(person, raw_pre or [], self.profile)
-                valid_pre = [d for d in pre_phone_boxes if d.confidence >= self.phone_conf_thres]
+                valid_pre = [d for d in pre_phone_boxes if d.confidence >= pre_conf]
                 if valid_pre:
                     (_, sh_y), sh_w, has_sh = shoulder_metrics(person)
                     best_pre = max(valid_pre, key=lambda d: d.confidence)
@@ -181,19 +192,49 @@ class CascadeEngine:
                 state.last_phone_box = best_pre.bbox_xyxy
 
             if state.status in (TrackStatus.SUSPICIOUS, TrackStatus.VIOLATION) and self.phone_detect_fn is not None:
+                l2_candidates.append((person, state, roi, pre_phone_boxes))
+
+        # Giới hạn ngân sách suy luận Mức 2 theo cơ chế Round-Robin để chống sập FPS khi phòng thi đông cùng cúi viết bài
+        if l2_candidates:
+            total_cand = len(l2_candidates)
+            if total_cand <= self.max_level2_per_frame:
+                selected_l2 = l2_candidates
+            else:
+                start = self._l2_rr_cursor % total_cand
+                selected_l2 = [
+                    l2_candidates[(start + offset) % total_cand]
+                    for offset in range(self.max_level2_per_frame)
+                ]
+                self._l2_rr_cursor = (start + self.max_level2_per_frame) % total_cand
+
+            req_hits = 1 if self.single_person_assist else 2
+            for person, state, roi, pre_phone_boxes in selected_l2:
+                det_conf = (
+                    max(0.15, self.phone_conf_thres * 0.75)
+                    if state.status == TrackStatus.VIOLATION
+                    else self.phone_conf_thres
+                )
                 if pre_phone_boxes is not None:
                     phone_boxes = pre_phone_boxes
                 else:
-                    raw_boxes = self.phone_detect_fn(frame, roi, self.phone_conf_thres)
+                    raw_boxes = self.phone_detect_fn(frame, roi, det_conf)
                     phone_boxes = filter_person_phone_boxes(person, raw_boxes or [], self.profile)
                     if not phone_boxes and self.profile != CameraProfile.REAR_VIEW:
                         fb_roi = compute_expanded_person_roi(person, w, h, scale=1.3)
                         if fb_roi != roi:
-                            fb_raw = self.phone_detect_fn(frame, fb_roi, self.phone_conf_thres)
+                            fb_raw = self.phone_detect_fn(frame, fb_roi, det_conf)
                             phone_boxes = filter_person_phone_boxes(person, fb_raw or [], self.profile)
-                req_hits = 1 if self.single_person_assist else 2
-                update_level2_verification(state, phone_boxes, conf_thres=self.phone_conf_thres, required_hits=req_hits)
+                update_level2_verification(
+                    state,
+                    phone_boxes,
+                    conf_thres=self.phone_conf_thres,
+                    required_hits=req_hits,
+                    dt=dt,
+                    hold_seconds=1.8,
+                )
 
+        for person in persons:
+            state = self.pose_tracker.tracks[person.track_id]
             old_status = self.track_statuses.get(person.track_id, TrackStatus.NORMAL)
             new_status = state.status
             if person.track_id not in self.track_statuses:

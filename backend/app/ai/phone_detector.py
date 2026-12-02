@@ -38,14 +38,18 @@ def compute_smart_roi_crop(
     vis_wrists = [kpts[i] for i in (9, 10) if kpts[i][2] >= ARM_KP_CONF]
     if vis_wrists:
         if len(vis_wrists) == 2 and abs(float(vis_wrists[0][1]) - float(vis_wrists[1][1])) > 0.35 * sh_w:
-            active_w = min(vis_wrists, key=lambda w: float(w[1]))
-            cx, cy = float(active_w[0]), float(active_w[1])
+            # Khi 1 tay chống cằm (cao) và 1 tay cầm điện thoại dưới bàn (thấp), bao trọn cả hai cổ tay
+            cx = (float(vis_wrists[0][0]) + float(vis_wrists[1][0])) * 0.5
+            cy_shifted = (float(vis_wrists[0][1]) + float(vis_wrists[1][1])) * 0.5
+            span_x = abs(float(vis_wrists[0][0]) - float(vis_wrists[1][0]))
+            span_y = abs(float(vis_wrists[0][1]) - float(vis_wrists[1][1]))
+            side = max(2.2 * sh_w, 240.0, span_x + 1.2 * sh_w, span_y + 1.2 * sh_w)
         else:
             cx = sum(float(w[0]) for w in vis_wrists) / len(vis_wrists)
             cy = sum(float(w[1]) for w in vis_wrists) / len(vis_wrists)
-        side = max(2.2 * sh_w, 240.0)
-        # Dịch tâm crop lên một chút vì điện thoại thường nằm phía trên cổ tay (trong lòng bàn tay)
-        cy_shifted = cy - 0.25 * sh_w
+            side = max(2.2 * sh_w, 240.0)
+            # Dịch tâm crop lên một chút vì điện thoại thường nằm phía trên cổ tay (trong lòng bàn tay)
+            cy_shifted = cy - 0.25 * sh_w
         x1 = int(max(0, cx - side * 0.5))
         y1 = int(max(0, cy_shifted - side * 0.5))
         x2 = int(min(frame_w, cx + side * 0.5))
@@ -116,25 +120,40 @@ def update_level2_verification(
     detections: list[PhoneDetectionBox],
     conf_thres: float = 0.60,
     required_hits: int = 2,
+    dt: float = 0.0,
+    hold_seconds: float = 0.0,
+    maintain_conf_ratio: float = 0.75,
 ) -> TrackRuntimeState:
-    valid = [d for d in detections if d.confidence >= conf_thres]
+    effective_thres = (
+        conf_thres * maintain_conf_ratio
+        if state.status == TrackStatus.VIOLATION
+        else conf_thres
+    )
+    valid = [d for d in detections if d.confidence >= effective_thres]
     if valid:
         best = max(valid, key=lambda d: d.confidence)
         state.phone_hits = min(required_hits + 1, state.phone_hits + 1)
         state.last_confidence = best.confidence
         state.last_phone_box = best.bbox_xyxy
-        if state.phone_hits >= required_hits:
+        if state.phone_hits >= required_hits or state.status == TrackStatus.VIOLATION:
             state.status = TrackStatus.VIOLATION
+            if hold_seconds > 0.0:
+                state.phone_hold_seconds = hold_seconds
     else:
         if not state.is_posture_suspect:
             state.phone_hits = 0
+            state.phone_hold_seconds = 0.0
             state.last_phone_box = None
             state.last_confidence = None
             state.suspect_seconds = 0.0
             state.status = TrackStatus.NORMAL
+        elif state.status == TrackStatus.VIOLATION and state.phone_hold_seconds > 0.0 and dt > 0.0:
+            # Giữ ổn định trạng thái VIOLATION trong cửa sổ trễ để tránh nhấp nháy khi YOLO hụt 1-2 frame
+            state.phone_hold_seconds = max(0.0, state.phone_hold_seconds - dt)
         else:
             state.phone_hits = max(0, state.phone_hits - 1)
             if state.phone_hits == 0:
+                state.phone_hold_seconds = 0.0
                 state.last_phone_box = None
                 state.last_confidence = None
                 if state.status == TrackStatus.VIOLATION:
