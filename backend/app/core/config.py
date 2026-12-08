@@ -25,9 +25,19 @@ def _resolve_default_database_url() -> str:
 
 
 DATABASE_URL = _resolve_default_database_url()
-POSE_WEIGHTS = os.getenv("POSE_WEIGHTS", "yolov8n-pose.pt")
+_DEFAULT_POSE = (
+    str(ROOT_DIR / "yolov8s-pose.pt")
+    if (ROOT_DIR / "yolov8s-pose.pt").exists()
+    else "yolov8n-pose.pt"
+)
+POSE_WEIGHTS = os.getenv("POSE_WEIGHTS", _DEFAULT_POSE)
 COCO_PHONE_WEIGHTS = os.getenv("COCO_PHONE_WEIGHTS", "yolov8n.pt")
-CCTV_PHONE_WEIGHTS = os.getenv("CCTV_PHONE_WEIGHTS", str(MODELS_DIR / "yolov8n_cctv.pt"))
+_DEFAULT_CCTV_PHONE = (
+    str(MODELS_DIR / "yolov8s_cctv.pt")
+    if (MODELS_DIR / "yolov8s_cctv.pt").exists()
+    else str(MODELS_DIR / "yolov8n_cctv.pt")
+)
+CCTV_PHONE_WEIGHTS = os.getenv("CCTV_PHONE_WEIGHTS", _DEFAULT_CCTV_PHONE)
 PHONE_WEIGHTS = os.getenv(
     "PHONE_WEIGHTS",
     CCTV_PHONE_WEIGHTS if Path(CCTV_PHONE_WEIGHTS).exists() else COCO_PHONE_WEIGHTS,

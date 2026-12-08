@@ -114,18 +114,21 @@ def build_roi_crop_dataset(
                 cv2.imwrite(str(dst_img_dir / f"{out_stem}.jpg"), crop)
                 (dst_lbl_dir / f"{out_stem}.txt").write_text("\n".join(yolo_lines) + "\n", encoding="utf-8")
 
-            # Add 1 hard-negative desk/classroom crop per train frame (no phone overlap)
+            # Add up to 3 hard-negative desk/shirt/classroom crops per train frame (no phone overlap)
             if split == "train" and w > c_w and h > c_h:
-                for neg_try in range(12):
+                neg_added = 0
+                for _ in range(30):
+                    if neg_added >= 3:
+                        break
                     nx1 = rng.randint(0, w - c_w)
                     ny1 = rng.randint(int(0.15 * (h - c_h)), h - c_h)
                     nx2, ny2 = nx1 + c_w, ny1 + c_h
                     if all(_box_ioa(b, (nx1, ny1, nx2, ny2)) == 0.0 for b in gt_boxes):
                         neg_crop = frame[ny1:ny2, nx1:nx2]
-                        out_stem = f"{img_path.stem}_neg0"
+                        out_stem = f"{img_path.stem}_neg{neg_added}"
                         cv2.imwrite(str(dst_img_dir / f"{out_stem}.jpg"), neg_crop)
                         (dst_lbl_dir / f"{out_stem}.txt").write_text("", encoding="utf-8")
-                        break
+                        neg_added += 1
 
     data_yaml = dst_root / "data.yaml"
     data_yaml.write_text(
@@ -141,28 +144,31 @@ def build_roi_crop_dataset(
 
 
 def finetune_cctv_phone_detector(
-    epochs: int = 25,
+    base_model: str = "yolov8s.pt",
+    epochs: int = 15,
     imgsz: int = 320,
     crop_size: int = 320,
 ) -> Path:
     root = Path(__file__).resolve().parents[2]
     src_root = root / "datasets" / "processed" / "cctv_by_room"
     dst_root = root / "datasets" / "processed" / "cctv_roi_crops"
-    out_weights = root / "storage" / "models" / "yolov8n_cctv.pt"
+    model_stem = Path(base_model).stem
+    out_weights = root / "storage" / "models" / f"{model_stem}_cctv.pt"
     out_weights.parent.mkdir(parents=True, exist_ok=True)
 
     data_yaml = build_roi_crop_dataset(src_root, dst_root, crop_size=crop_size)
-    model = YOLO("yolov8n.pt")
+    model = YOLO(base_model)
     results = model.train(
         data=str(data_yaml),
         epochs=epochs,
         imgsz=imgsz,
         batch=16,
         workers=0,
-        patience=10,
-        close_mosaic=5,
+        patience=6,
+        cos_lr=True,
+        close_mosaic=4,
         project=str(root / "runs"),
-        name="cctv_phone_roi_yolov8n",
+        name=f"cctv_phone_roi_{model_stem}",
         exist_ok=True,
         verbose=True,
     )

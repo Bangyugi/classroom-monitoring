@@ -25,10 +25,7 @@ Hệ thống phát hiện hành vi sử dụng điện thoại trong lớp học
 python -m pip install -r backend/requirements.txt
 ```
 
-*(Tùy chọn)* Khởi chạy PostgreSQL bằng Docker (nếu không bật Docker, hệ thống tự động dùng SQLite tại `storage/classroom.db`):
-```powershell
-docker compose up -d
-```
+
 
 ### Bước 2: Khởi chạy Backend FastAPI (Cổng `8000`)
 ```powershell

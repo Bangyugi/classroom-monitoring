@@ -222,6 +222,7 @@ class MonitoringWorker:
     def _dedupe_overlapping_persons(
         self,
         candidates: list[tuple[float, PersonDetection]],
+        profile: CameraProfile = CameraProfile.FRONT_VIEW,
     ) -> list[PersonDetection]:
         # Ưu tiên khung có độ tin cậy cao hơn (nếu đang là track đã được theo dõi trước đó thì giữ ổn định ID)
         existing_ids = set(self.engine.pose_tracker.tracks.keys()) if self.engine else set()
@@ -232,12 +233,14 @@ class MonitoringWorker:
             ),
             reverse=True,
         )
+        iou_limit = 0.65 if profile == CameraProfile.REAR_VIEW else 0.55
+        contain_limit = 0.85 if profile == CameraProfile.REAR_VIEW else 0.78
         kept: list[PersonDetection] = []
         for _, cand in candidates:
             is_dup = False
             for prev in kept:
                 iou, containment = self._box_iou_and_containment(cand.bbox_xyxy, prev.bbox_xyxy)
-                if iou >= 0.55 or (containment >= 0.78 and self._same_person_anchor(cand, prev)):
+                if iou >= iou_limit or (containment >= contain_limit and self._same_person_anchor(cand, prev)):
                     is_dup = True
                     break
             if not is_dup:
@@ -248,15 +251,22 @@ class MonitoringWorker:
         self, frame: np.ndarray, profile: CameraProfile = CameraProfile.FRONT_VIEW
     ) -> list[PersonDetection]:
         self._ensure_pose_model()
-        infer_imgsz = 960 if profile == CameraProfile.REAR_VIEW else 640
-        infer_conf = 0.18 if profile == CameraProfile.REAR_VIEW else 0.25
+        is_rear = profile == CameraProfile.REAR_VIEW
+        infer_imgsz = 960 if is_rear else 640
+        infer_conf = 0.14 if is_rear else 0.25
+        infer_iou = 0.60 if is_rear else 0.45
+        tracker_cfg = (
+            str(Path(__file__).resolve().parent / "bytetrack_cctv.yaml")
+            if is_rear
+            else "bytetrack.yaml"
+        )
         results = self._pose_model.track(
             frame,
             persist=True,
-            tracker="bytetrack.yaml",
+            tracker=tracker_cfg,
             imgsz=infer_imgsz,
             conf=infer_conf,
-            iou=0.45,
+            iou=infer_iou,
             verbose=False,
         )
         candidates: list[tuple[float, PersonDetection]] = []
@@ -279,7 +289,7 @@ class MonitoringWorker:
                     PersonDetection(track_id=int(track_id), bbox_xyxy=xyxy, keypoints_xyc=kpts),
                 )
             )
-        return self._dedupe_overlapping_persons(candidates)
+        return self._dedupe_overlapping_persons(candidates, profile=profile)
 
     def _run_loop(self, classroom_id: int):
         with SessionLocal() as db:
